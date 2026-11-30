@@ -13,6 +13,7 @@
 //!   GET  /status     → 注册状态 + open_api 配置快照
 //!   POST /rpc        → body = 一行 JSON-RPC（同 stdio ipc）
 //!
+//! 安全约束：仅回环绑定；拒绝 Origin/非法 Host；系统级 method 不通过 HTTP 暴露。
 //! 不做：鉴权 token、SSE、注入按键、LAN 绑定（后续增量）。
 
 use serde::{Deserialize, Serialize};
@@ -240,17 +241,50 @@ fn serve_connection(mut stream: TcpStream) -> Result<(), String> {
     }
 
     let req = String::from_utf8_lossy(&got);
+    // 浏览器可通过 DNS rebinding / 表单 / fetch 访问 127.0.0.1；只绑回环并不够。
+    // 拒绝带 Origin 的跨站请求，并校验 Host 必须是本机地址。
+    if !is_local_request(&req) {
+        let payload = r#"{"error":"forbidden"}"#;
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(resp.as_bytes()).map_err(|e| format!("write: {e}"))?;
+        return Ok(());
+    }
     let (method, path, body) = parse_http_request(&req)?;
     let (status, content_type, payload) = route(&method, &path, body);
 
+    // 不再发 Access-Control-Allow-Origin: *：任何网页都能跨域读写本机 API 是实际风险。
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{payload}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{payload}",
         payload.as_bytes().len()
     );
     stream
         .write_all(resp.as_bytes())
         .map_err(|e| format!("write: {e}"))?;
     Ok(())
+}
+
+/// 只接受本机客户端：有 Origin 头一律拒绝（浏览器跨站请求），
+/// Host 必须是 127.0.0.1 / localhost（可带端口）。
+fn is_local_request(raw: &str) -> bool {
+    let head = raw.split("\r\n\r\n").next().unwrap_or(raw);
+    let mut host_ok = false;
+    for line in head.lines().skip(1) {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("origin:") {
+            if !rest.trim().is_empty() {
+                return false;
+            }
+        }
+        if let Some(rest) = lower.strip_prefix("host:") {
+            let host = rest.trim();
+            let host = host.split(':').next().unwrap_or("");
+            host_ok = host == "127.0.0.1" || host == "localhost";
+        }
+    }
+    host_ok
 }
 
 fn find_header_end(data: &[u8]) -> Option<usize> {
@@ -291,7 +325,7 @@ fn route(method: &str, path: &str, body: String) -> (u16, &'static str, String) 
                 "version": env!("CARGO_PKG_VERSION"),
                 "endpoints": ["GET /health", "GET /status", "POST /rpc"],
                 "bind": "127.0.0.1 only",
-                "docs": "POST /rpc with JSON-RPC body (methods: version/status/register/unregister/enable/disable/query/open_api.get/open_api.set)",
+                "docs": "POST /rpc with JSON-RPC body (HTTP methods: version/status/query/open_api.get/open_api.set; register/unregister/enable/disable are stdio-only)",
             })
             .to_string(),
         ),
@@ -342,7 +376,7 @@ fn route(method: &str, path: &str, body: String) -> (u16, &'static str, String) 
                     json!({"error":{"code":-32700,"message":"empty body"}}).to_string(),
                 );
             }
-            let response = crate::ipc::handle_request(trimmed);
+            let response = crate::ipc::handle_http_request(trimmed);
             (200, "application/json; charset=utf-8", response)
         }
         ("OPTIONS", _) => (
@@ -473,5 +507,25 @@ mod tests {
         assert_eq!(m, "GET");
         assert_eq!(p, "/health");
         assert!(b.is_empty());
+    }
+
+    #[test]
+    fn rejects_browser_cross_origin_and_foreign_host() {
+        assert!(is_local_request("GET /health HTTP/1.1\r\nHost: 127.0.0.1:23331\r\n\r\n"));
+        assert!(!is_local_request(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
+        assert!(!is_local_request("GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n"));
+    }
+
+    #[test]
+    fn http_rpc_blocks_system_state_methods() {
+        for method in ["register", "unregister", "enable", "disable"] {
+            let req = format!(r#"{{"method":"{method}","params":{{}},"id":1}}"#);
+            let resp = crate::ipc::handle_http_request(&req);
+            assert!(resp.contains("-32604"), "{method} should be blocked over HTTP: {resp}");
+        }
+        let ok = crate::ipc::handle_http_request(r#"{"method":"version","params":{},"id":2}"#);
+        assert!(ok.contains("\"result\""), "version should still work: {ok}");
     }
 }

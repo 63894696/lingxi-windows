@@ -113,7 +113,10 @@ pub fn handle_request(line: &str) -> String {
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .unwrap_or_else(|| {
-                    let exe = std::env::current_exe().expect("current_exe");
+                    // stdio IPC 是子进程入口，current_exe 可能因权限/竞态失败。
+                    // 不能在这里 panic：会直接把调用方的注册流程炸掉。
+                    let exe = std::env::current_exe()
+                        .unwrap_or_else(|_| std::path::PathBuf::from("prisir_tsfsvc.exe"));
                     exe.parent()
                         .unwrap_or_else(|| std::path::Path::new("."))
                         .join("prisir_ime_tsf.dll")
@@ -193,6 +196,23 @@ pub fn handle_request(line: &str) -> String {
         },
         other => err(id, -32601, format!("method not found: {other}")),
     }
+}
+
+/// HTTP /rpc 专用入口：注册/注销/启停这类改变系统状态的 method 只允许走
+/// stdio IPC 或本机设置界面，不能从浏览器可触达的 localhost HTTP 暴露。
+pub fn handle_http_request(line: &str) -> String {
+    let req: IpcRequest = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => return err(None, -32700, format!("parse error: {e}")),
+    };
+    if matches!(req.method.as_str(), "register" | "unregister" | "enable" | "disable") {
+        return err(
+            req.id.clone(),
+            -32604,
+            "method not available over HTTP; use stdio IPC or the local settings UI",
+        );
+    }
+    handle_request(line)
 }
 
 /// 启动 stdio JSON-RPC server: 循环读 stdin 行 → handle_request → 写 stdout 行。

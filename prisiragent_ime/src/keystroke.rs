@@ -19,6 +19,7 @@
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -48,11 +49,16 @@ pub const DEFAULT_CAND_PER_PAGE: usize = 5;
 /// 读每行候选数配置。环境变量 PRISIR_CAND_PER_PAGE ∈ [3, 9],非法/未设 → 默认 5。
 /// 设置面板落地后改成读配置文件/注册表,这里先留 env 通道。
 pub fn cand_per_page() -> usize {
-    std::env::var("PRISIR_CAND_PER_PAGE")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| (3..=9).contains(&n))
-        .unwrap_or(DEFAULT_CAND_PER_PAGE)
+    // 每键翻页/候选切片都会调用；环境变量在进程内不会再变，读一次即可。
+    // 之前每次调用都读 env，热路径上有不必要的系统调用。
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("PRISIR_CAND_PER_PAGE")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| (3..=9).contains(&n))
+            .unwrap_or(DEFAULT_CAND_PER_PAGE)
+    })
 }
 
 /// 兼容旧代码:仍有一些地方用 CAND_PER_PAGE 常量(测试/日志)。运行时翻页用 `cand_per_page()`。
@@ -69,10 +75,13 @@ pub fn query_and_classify(
     pb: &PinyinBuffer,
     h: *mut std::ffi::c_void,
 ) -> (Vec<Candidate>, bool) {
-    let cands = pb.query_candidates(h);
+    // 空缓冲区绝不能再查引擎：引擎对空串可能返回默认候选，而 OnTestKeyDown
+    // 曾用「候选非空」判定正在打字，导致退格/句号一边被吃一边放行 → 键被丢弃。
+    // 现在空缓冲直接返回空候选，退格删空后状态也立即干净。
     if h.is_null() || pb.buf.is_empty() {
-        return (cands, false);
+        return (Vec::new(), false);
     }
+    let cands = pb.query_candidates(h);
     // exact_flag = -1:让引擎自己判词库精确命中。
     // 不能传 cands.len() —— query() 有模糊音/贪心兼底,hello/world 也能返回 50 条。
     if crate::ffi::classify_with(h, &pb.buf, -1) == 2 {

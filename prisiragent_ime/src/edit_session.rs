@@ -42,6 +42,7 @@ pub(crate) enum DocOp {
 
 /// edit session 需要的共享字段(全部 Arc 克隆,来自 TsfInputProcessor)。
 /// 独立打包是为了不持有整个 COM 对象,避免 AddRef 循环。
+#[derive(Clone)]
 pub(crate) struct EditSessionState {
     pub context: Arc<Mutex<Option<ITfContext>>>,
     pub composition: Arc<Mutex<Option<ITfComposition>>>,
@@ -77,14 +78,14 @@ impl PrisirEditSession_Impl {
 
         // 取 context(供后面 SetSelection 把光标设到拼音串末尾)。
         let ctx_for_sel = {
-            let g = self.this.st.context.lock().unwrap();
+            let g = self.this.st.context.lock().unwrap_or_else(|e| e.into_inner());
             g.clone()
         };
 
         // 1. composition 不存在 → StartComposition
-        if self.this.st.composition.lock().unwrap().is_none() {
+        if self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             let ctx = {
-                let g = self.this.st.context.lock().unwrap();
+                let g = self.this.st.context.lock().unwrap_or_else(|e| e.into_inner());
                 g.clone()
             };
             let Some(ctx) = ctx else {
@@ -116,13 +117,13 @@ impl PrisirEditSession_Impl {
                 }
             };
             let ctx_comp: ITfContextComposition = ctx.cast()?;
-            // composition 终止 sink:用 TsfInputProcessor 本体不必要,这里传一个简单的 sink 也行,
-            // 但 StartComposition 要求非 null sink。复用主对象的 ITfCompositionSink 会引入循环,
-            // 故用一个独立的 no-op sink。
-            let sink: ITfCompositionSink = NoopCompositionSink.into();
+            // composition 终止 sink：只持有共享状态句柄（不持有 COM 对象），不会形成 AddRef 循环。
+            // 旧代码用 no-op sink，宿主主动终止 composition 后本地句柄永远留着，
+            // heal_stale_composition 只能每键重试且常常拿错上下文 → 退格/标点卡死。
+            let sink: ITfCompositionSink = CompositionStateSink { st: self.this.st.clone() }.into();
             let comp = unsafe { ctx_comp.StartComposition(ec, &range, &sink) }?;
-            *self.this.st.composition.lock().unwrap() = Some(comp);
-            *self.this.st.composition_range.lock().unwrap() = Some(range);
+            *self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner()) = Some(comp);
+            *self.this.st.composition_range.lock().unwrap_or_else(|e| e.into_inner()) = Some(range);
             #[cfg(feature = "dllentry_log")]
             crate::com_class_factory::log_dll_entry("EditSession: StartComposition(at selection) OK");
         }
@@ -135,7 +136,7 @@ impl PrisirEditSession_Impl {
         //    现拿当前真实覆盖的活 range**,它始终指着 composition 实际区间,SetText 是真替换,
         //    光标随 composition 末尾走。不再复用缓存 range。
         let comp = {
-            let g = self.this.st.composition.lock().unwrap();
+            let g = self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner());
             g.clone()
         };
         if let Some(comp) = comp {
@@ -153,11 +154,14 @@ impl PrisirEditSession_Impl {
                     if let Some(ctx) = &ctx_for_sel {
                         if let Ok(sel_range) = unsafe { range.Clone() } {
                             let _ = unsafe { sel_range.Collapse(ec, TF_ANCHOR_END) };
-                            let sel = TF_SELECTION {
+                            let mut sel = TF_SELECTION {
                                 range: core::mem::ManuallyDrop::new(Some(sel_range)),
                                 style: TF_SELECTIONSTYLE { ase: TF_AE_END, fInterimChar: BOOL(0) },
                             };
-                            let r = unsafe { ctx.SetSelection(ec, &[sel]) };
+                            let r = unsafe { ctx.SetSelection(ec, std::slice::from_ref(&sel)) };
+                            // SetSelection 不接管 range 所有权；ManuallyDrop 只是满足 FFI 布局，
+                            // 调用完必须显式释放，否则每敲一个字母就漏一个 ITfRange 引用。
+                            drop(unsafe { core::mem::ManuallyDrop::take(&mut sel.range) });
                             #[cfg(feature = "dllentry_log")]
                             crate::com_class_factory::log_dll_entry(&format!("EditSession: SetSelection(end) ok={}", r.is_ok()));
                         }
@@ -182,24 +186,25 @@ impl PrisirEditSession_Impl {
         crate::com_class_factory::log_dll_entry(&format!("EditSession: Commit text='{}'", text));
 
         let ctx = {
-            let g = self.this.st.context.lock().unwrap();
+            let g = self.this.st.context.lock().unwrap_or_else(|e| e.into_inner());
             g.clone()
         };
         let Some(ctx) = ctx else {
             #[cfg(feature = "dllentry_log")]
-            crate::com_class_factory::log_dll_entry("EditSession: no context, skip commit");
-            return Ok(());
+            crate::com_class_factory::log_dll_entry("EditSession: no context, commit failed");
+            // 以前静默返回 Ok(())，调用方以为字已经上屏、缓冲却被清掉 → 用户丢字。
+            return Err(Error::from(E_UNEXPECTED));
         };
 
         let wide: Vec<u16> = text.encode_utf16().collect();
 
         // 优先:composition 的活 range 上直接写结果串(替换拼音),再 EndComposition finalize。
         let comp = {
-            let mut g = self.this.st.composition.lock().unwrap();
+            let mut g = self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner());
             g.take()
         };
         // 缓存的 composition_range 一并清掉(update 已改用 GetRange,不再维护它)。
-        self.this.st.composition_range.lock().unwrap().take();
+        self.this.st.composition_range.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(comp) = comp {
             // 用 composition.GetRange() 现拿当前真实覆盖的活 range(同 update_composition 的修法),
             // SetText 真替换拼音为结果串;EndComposition finalize 时光标随 composition 末尾走,
@@ -214,11 +219,12 @@ impl PrisirEditSession_Impl {
                     // 下次输入接在后面(修「世界你好」倒置)。
                     if let Ok(sel_range) = unsafe { range.Clone() } {
                         let _ = unsafe { sel_range.Collapse(ec, TF_ANCHOR_END) };
-                        let sel = TF_SELECTION {
+                        let mut sel = TF_SELECTION {
                             range: core::mem::ManuallyDrop::new(Some(sel_range)),
                             style: TF_SELECTIONSTYLE { ase: TF_AE_END, fInterimChar: BOOL(0) },
                         };
-                        let r = unsafe { ctx.SetSelection(ec, &[sel]) };
+                        let r = unsafe { ctx.SetSelection(ec, std::slice::from_ref(&sel)) };
+                        drop(unsafe { core::mem::ManuallyDrop::take(&mut sel.range) });
                         #[cfg(feature = "dllentry_log")]
                         crate::com_class_factory::log_dll_entry(&format!("EditSession: Commit SetSelection(end) ok={}", r.is_ok()));
                     }
@@ -242,7 +248,7 @@ impl PrisirEditSession_Impl {
                     crate::com_class_factory::log_dll_entry(&format!(
                         "EditSession: Commit EndComposition FAIL hr=0x{:08X} (句柄放回,等 heal)",
                         e.code().0 as u32));
-                    *self.this.st.composition.lock().unwrap() = Some(comp);
+                    *self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner()) = Some(comp);
                     return Err(e);
                 }
             }
@@ -259,11 +265,12 @@ impl PrisirEditSession_Impl {
         }?;
         if let Ok(sel_range) = unsafe { inserted.Clone() } {
             let _ = unsafe { sel_range.Collapse(ec, TF_ANCHOR_END) };
-            let sel = TF_SELECTION {
+            let mut sel = TF_SELECTION {
                 range: core::mem::ManuallyDrop::new(Some(sel_range)),
                 style: TF_SELECTIONSTYLE { ase: TF_AE_END, fInterimChar: BOOL(0) },
             };
-            let _ = unsafe { ctx.SetSelection(ec, &[sel]) };
+            let _ = unsafe { ctx.SetSelection(ec, std::slice::from_ref(&sel)) };
+            drop(unsafe { core::mem::ManuallyDrop::take(&mut sel.range) });
         }
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry("EditSession: Commit InsertTextAtSelection(fallback) OK");
@@ -276,14 +283,14 @@ impl PrisirEditSession_Impl {
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry("EditSession: EndComposition");
         let comp = {
-            let mut g = self.this.st.composition.lock().unwrap();
+            let mut g = self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner());
             g.take()
         };
         if let Some(comp) = comp {
             // 同 commit:失败必须把句柄放回,否则状态与 host 不一致 → 后续按键被幽灵 composition 吞。
             match unsafe { comp.EndComposition(ec) } {
                 Ok(()) => {
-                    self.this.st.composition_range.lock().unwrap().take();
+                    self.this.st.composition_range.lock().unwrap_or_else(|e| e.into_inner()).take();
                     #[cfg(feature = "dllentry_log")]
                     crate::com_class_factory::log_dll_entry("EditSession: EndComposition OK");
                 }
@@ -292,7 +299,7 @@ impl PrisirEditSession_Impl {
                     crate::com_class_factory::log_dll_entry(&format!(
                         "EditSession: EndComposition FAIL hr=0x{:08X} (句柄放回,等 heal)",
                         e.code().0 as u32));
-                    *self.this.st.composition.lock().unwrap() = Some(comp);
+                    *self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner()) = Some(comp);
                     return Err(e);
                 }
             }
@@ -312,7 +319,7 @@ impl PrisirEditSession_Impl {
         crate::com_class_factory::log_dll_entry("EditSession: CancelComposition (SetText CORRECTION + End)");
         // 1. 清空组合 range 文本(丢弃拼音),TF_ST_CORRECTION 触发宿主重绘删除区
         let range = {
-            let mut g = self.this.st.composition_range.lock().unwrap();
+            let mut g = self.this.st.composition_range.lock().unwrap_or_else(|e| e.into_inner());
             g.take()
         };
         if let Some(range) = range {
@@ -323,7 +330,7 @@ impl PrisirEditSession_Impl {
         }
         // 2. 结束组合(range 已空,无文本可 finalize)
         let comp = {
-            let mut g = self.this.st.composition.lock().unwrap();
+            let mut g = self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner());
             g.take()
         };
         if let Some(comp) = comp {
@@ -334,7 +341,7 @@ impl PrisirEditSession_Impl {
             // 失败 = host 侧组合还在;放回句柄让 heal_stale_composition 下次重试。
             // 不放回的话状态显示「已结束」而 host 仍卡在组合里 → 退格被吞(2026-11-25)。
             if let Err(e) = r {
-                *self.this.st.composition.lock().unwrap() = Some(comp);
+                *self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner()) = Some(comp);
                 self.repaint_host();
                 return Err(e);
             }
@@ -354,7 +361,7 @@ impl PrisirEditSession_Impl {
     /// GetWnd 对无窗宿主(UWP/某些控件)会失败,此时静默跳过(不影响正确性,只是不加速刷新)。
     fn repaint_host(&self) {
         use windows::Win32::Graphics::Gdi::InvalidateRect;
-        let ctx = { let g = self.this.st.context.lock().unwrap(); g.clone() };
+        let ctx = { let g = self.this.st.context.lock().unwrap_or_else(|e| e.into_inner()); g.clone() };
         let Some(ctx) = ctx else { return };
         let view: std::result::Result<ITfContextView, _> = unsafe { ctx.GetActiveView() };
         let Ok(view) = view else { return };
@@ -370,14 +377,38 @@ impl PrisirEditSession_Impl {
     }
 }
 
-/// 独立的 no-op ITfCompositionSink — StartComposition 需要非 null sink,
-/// 但 composition 终止时的清理我们在 commit/Deactivate 里自己做,这里不需逻辑。
-/// 独立对象避免与 TsfInputProcessor 形成 AddRef 循环。
+/// composition 被宿主主动终止时的清理 sink。
+/// 只持有 EditSessionState（Arc<Mutex<...>> 的克隆），不持有 TsfInputProcessor，
+/// 因此不会形成 AddRef 循环；但能在宿主侧先结束 composition 时同步清掉本地句柄。
 #[windows::core::implement(ITfCompositionSink)]
-pub(crate) struct NoopCompositionSink;
+pub(crate) struct CompositionStateSink {
+    st: EditSessionState,
+}
 
-impl ITfCompositionSink_Impl for NoopCompositionSink_Impl {
-    fn OnCompositionTerminated(&self, _ecwrite: u32, _pcomposition: Option<&ITfComposition>) -> Result<()> {
+impl ITfCompositionSink_Impl for CompositionStateSink_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        pcomposition: Option<&ITfComposition>,
+    ) -> Result<()> {
+        let current = {
+            let g = self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        // 只清与之匹配的那个 composition：晚到的旧 composition 回调不能把新句柄清掉。
+        match (current.as_ref(), pcomposition) {
+            (Some(cur), Some(term)) => {
+                if windows::core::Interface::as_raw(cur)
+                    != windows::core::Interface::as_raw(term)
+                {
+                    return Ok(());
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => return Ok(()),
+            (None, None) => {}
+        }
+        self.this.st.composition.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.this.st.composition_range.lock().unwrap_or_else(|e| e.into_inner()).take();
         Ok(())
     }
 }
@@ -461,7 +492,7 @@ struct CaretQuerySession {
 impl ITfEditSession_Impl for CaretQuerySession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         CARET_RESULT.with(|c| c.set(None));
-        let Some(range) = self.this.range.lock().unwrap().clone() else {
+        let Some(range) = self.this.range.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return Ok(()); // 无 composition,不在打字 → None
         };
         // 拿 active view → GetTextExt 求 range 的屏幕包围盒。

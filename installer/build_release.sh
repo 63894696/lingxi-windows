@@ -30,6 +30,11 @@ CHECK="${ROOT}/installer/check_release.py"
 MAKENSIS="${MAKENSIS:-C:/Program Files (x86)/NSIS/makensis.exe}"
 # Python 前端权威源（不在本仓库，装包时复制进 stage）
 PY_SRC="${LINGXIME_PY_SRC:-${HOME}/voice_input/lingxi_ime}"
+# Git Bash 继承的 PATH 可达 6KB+，vcvars64 再前置 MSVC 路径会触发
+# "输入行太长 / 命令语法不正确" → cmd 静默 exit 255（build 卡在 0/6）。
+# 给 cmd 桥接一个精简 PATH：System32 + cargo bin 足够（vcvars64 自己会补 MSVC 路径）。
+CARGO_BIN_DIR="$(dirname "$(command -v cargo)")"
+CMD_PATH="/c/Windows/System32:/c/Windows:/c/Windows/System32/Wbem:${CARGO_BIN_DIR}"
 
 NO_NSIS=0
 SKIP_BUILD=0
@@ -56,7 +61,7 @@ python --version 2>&1 | head -1
 # Git Bash → cmd 的嵌套引号会被吃掉，统一走 installer/_cargo_release.bat 桥接。
 CARGO_BAT="${ROOT}/installer/_cargo_release.bat"
 [[ -f "${CARGO_BAT}" ]] || die "缺构建桥: ${CARGO_BAT}"
-cmd //c "$(cygpath -w "${CARGO_BAT}")" --where-link >/dev/null \
+PATH="${CMD_PATH}" cmd //c "$(cygpath -w "${CARGO_BAT}")" --where-link >/dev/null \
   || die "找不到 MSVC link.exe（vcvars64 失败）"
 
 # ── 1) 版本号 ────────────────────────────────────────────────────────────────
@@ -74,7 +79,7 @@ echo "[build] ${VERSION} (${CHANNEL})"
 
 build_crate() {
   local dir="$1"; shift
-  cmd //c "$(cygpath -w "${CARGO_BAT}")" "$(cygpath -w "${dir}")" "$@" \
+  PATH="${CMD_PATH}" cmd //c "$(cygpath -w "${CARGO_BAT}")" "$(cygpath -w "${dir}")" "$@" \
     || die "cargo build 失败: ${dir} $*"
 }
 

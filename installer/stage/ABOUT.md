@@ -1,4 +1,4 @@
-# 灵犀拼音输入法 for Windows — 关于
+﻿# 灵犀拼音输入法 for Windows — 关于
 
 灵犀拼音输入法（Windows / TSF）由 BabelSpan · Prisir（湃睿思）提供。
 
@@ -10,7 +10,7 @@
 
 官网：https://www.babelspan.com/
 
-版权所有 © 2026 BabelSpan。本软件依据 GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）授权，按「原样」提供，不附带任何担保或条件。完整授权见安装目录 LICENSE.txt（AGPL-3.0-or-later）。
+版权所有 © 2026 BabelSpan。本软件依据 GNU Affero General Public License v3.0（AGPL-3.0-only）授权，按「原样」提供，不附带任何担保或条件。完整授权见安装目录 LICENSE.txt（AGPL-3.0-only）。
 
 ## 使用说明
 
@@ -37,7 +37,7 @@
 - 本软件为本地工具，安装、配置与使用风险由用户自行承担。
 - 请仅将本软件用于合法用途。
 - 词库与学习数据归用户本地管理；卸载前请自行备份。
-- 完整法律文本以安装目录 LICENSE.txt（GNU Affero General Public License v3.0 or later）为准。
+- 完整法律文本以安装目录 LICENSE.txt（GNU Affero General Public License v3.0）为准。
 
 官网：https://www.babelspan.com/
 

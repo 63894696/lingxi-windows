@@ -274,6 +274,16 @@ pub(crate) fn engine_handle_async() -> *mut std::ffi::c_void {
             #[cfg(feature = "dllentry_log")]
             crate::com_class_factory::log_dll_entry(&format!(
                 "engine_build: background load DONE, handle_null={}", h.is_null()));
+            // 失败绝不能写进 OnceLock：一次加载失败（DLL 缺失/被占用）会把空句柄
+            // 永久缓存到进程退出，此后字母全被吞、候选永远空。只在成功时 set，
+            // 并释放 BUILDING 标志，让下一次按键重新尝试加载。
+            if h.is_null() {
+                #[cfg(feature = "dllentry_log")]
+                crate::com_class_factory::log_dll_entry(
+                    "engine_build: load FAILED, keep retryable (no null cached)");
+                ENGINE_BUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
             // static OnceLock 进程级,无悬垂;set 只生效一次。
             let _ = ENGINE_HANDLE.set(EnginePtr(h));
             ENGINE_BUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -337,52 +347,52 @@ impl ITfTextInputProcessor_Impl for TsfInputProcessor_Impl {
 
         // 0. T20: 撤销 LangBarItem + AdviseItemSink
         //     拿 mgr 的 clone(防止 Option take 后 lifetime 冲突),RemoveItem + UnadviseItemSink。
-        let mgr_opt = inner.langbar_mgr.lock().unwrap().clone();
+        let mgr_opt = inner.langbar_mgr.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(mgr) = mgr_opt {
-            let cookie = *inner.langbar_cookie.lock().unwrap();
+            let cookie = *inner.langbar_cookie.lock().unwrap_or_else(|e| e.into_inner());
             if cookie != 0 {
                 if let Err(e) = unsafe { mgr.UnadviseItemSink(cookie) } {
                     eprintln!("[prisir_tsf] UnadviseItemSink failed: {e}");
                 }
-                *inner.langbar_cookie.lock().unwrap() = 0;
+                *inner.langbar_cookie.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             }
-            let item_opt = inner.langbar_item.lock().unwrap().clone();
+            let item_opt = inner.langbar_item.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(item) = item_opt {
                 if let Err(e) = unsafe { mgr.RemoveItem(&item) } {
                     eprintln!("[prisir_tsf] RemoveItem failed: {e}");
                 }
             }
         }
-        inner.langbar_item.lock().unwrap().take();
-        inner.langbar_mgr.lock().unwrap().take();
+        inner.langbar_item.lock().unwrap_or_else(|e| e.into_inner()).take();
+        inner.langbar_mgr.lock().unwrap_or_else(|e| e.into_inner()).take();
 
         // 1. 撤销 ITfKeyEventSink — 走 ITfKeystrokeMgr::UnadviseKeyEventSink(tid)(与 Advise 对齐)
-        if *inner.key_sink_cookie.lock().unwrap() != 0 {
-            if let Some(tim) = inner.tim.lock().unwrap().as_ref() {
-                let tid = *inner.client_tid.lock().unwrap();
+        if *inner.key_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
+            if let Some(tim) = inner.tim.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(kmgr) = tim.cast::<ITfKeystrokeMgr>() {
                     let _ = unsafe { kmgr.UnadviseKeyEventSink(tid) };
                 }
             }
-            *inner.key_sink_cookie.lock().unwrap() = 0;
+            *inner.key_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         }
 
         // 2. 撤销 ITfThreadMgr 上的 ITfThreadMgrEventSink
-        if let Some(tim) = inner.tim.lock().unwrap().as_ref() {
-            let cookie = *inner.threadmgr_sink_cookie.lock().unwrap();
+        if let Some(tim) = inner.tim.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let cookie = *inner.threadmgr_sink_cookie.lock().unwrap_or_else(|e| e.into_inner());
             if cookie != 0 {
                 let tim_source: ITfSource = tim.cast()?;
                 let _ = unsafe { tim_source.UnadviseSink(cookie) };
-                *inner.threadmgr_sink_cookie.lock().unwrap() = 0;
+                *inner.threadmgr_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             }
         }
 
         // 3. 清空句柄
-        inner.context.lock().unwrap().take();
-        inner.tim.lock().unwrap().take();
+        inner.context.lock().unwrap_or_else(|e| e.into_inner()).take();
+        inner.tim.lock().unwrap_or_else(|e| e.into_inner()).take();
 
         // 4. 清空拼音缓冲(下一轮激活是干净的)
-        inner.state.lock().unwrap().pinyin.reset();
+        inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
 
         Ok(())
     }
@@ -415,7 +425,7 @@ impl TsfInputProcessor_Impl {
         let inner = &self.this;
 
         // 1. 保存 ITfThreadMgr 句柄(便于后续 GetFocus / SetFocus 调用)
-        inner.tim.lock().unwrap().replace(ptim.clone());
+        inner.tim.lock().unwrap_or_else(|e| e.into_inner()).replace(ptim.clone());
 
         // 1a0. 每日活跃信号(2026-09-04):切到 Prisir 输入法即算「活跃」,不管打不打字。
         //    挂 Activate 而非引擎预建(后者要真打字才触发;只翻菜单的用户统计不到)。
@@ -428,12 +438,12 @@ impl TsfInputProcessor_Impl {
         //    AdviseKeyEventSink 只需 ptim+tid,与 focus context 无关,放最前保证总能武装。
         //    幂等:重复 Activate 先 Unadvise 再 Advise,避免重复订阅。
         {
-            let tid_existing = *inner.client_tid.lock().unwrap();
-            if *inner.key_sink_cookie.lock().unwrap() != 0 && tid_existing != 0 {
+            let tid_existing = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
+            if *inner.key_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) != 0 && tid_existing != 0 {
                 if let Ok(kmgr) = ptim.cast::<ITfKeystrokeMgr>() {
                     let _ = unsafe { kmgr.UnadviseKeyEventSink(tid_existing) };
                 }
-                *inner.key_sink_cookie.lock().unwrap() = 0;
+                *inner.key_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             }
             let ks_res: Result<()> = (|| {
                 let kmgr: ITfKeystrokeMgr = ptim.cast()?;
@@ -442,8 +452,8 @@ impl TsfInputProcessor_Impl {
             })();
             match ks_res {
                 Ok(()) => {
-                    *inner.key_sink_cookie.lock().unwrap() = 1;
-                    *inner.client_tid.lock().unwrap() = tid;
+                    *inner.key_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+                    *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner()) = tid;
                     alog!("activate_inner: KeyEventSink armed via ITfKeystrokeMgr tid={tid}");
                 }
                 Err(e) => {
@@ -497,9 +507,9 @@ impl TsfInputProcessor_Impl {
                 eprintln!("[prisir_tsf] LangBarItemMgr::AdviseItemSink failed: {e}");
                 alog!("activate_inner: LangBar AdviseItemSink FAIL {e}");
             }
-            *inner.langbar_mgr.lock().unwrap() = Some(mgr);
-            *inner.langbar_cookie.lock().unwrap() = cookie;
-            *inner.langbar_item.lock().unwrap() = Some(item.clone());
+            *inner.langbar_mgr.lock().unwrap_or_else(|e| e.into_inner()) = Some(mgr);
+            *inner.langbar_cookie.lock().unwrap_or_else(|e| e.into_inner()) = cookie;
+            *inner.langbar_item.lock().unwrap_or_else(|e| e.into_inner()) = Some(item.clone());
             eprintln!("[prisir_tsf] LangBarItem registered (cookie={cookie})");
             alog!("activate_inner: LangBar registered cookie={cookie}");
             Some(item)
@@ -516,7 +526,7 @@ impl TsfInputProcessor_Impl {
                 if let Ok(ts) = ptim.cast::<ITfSource>() {
                     if let Ok(mu) = unsafe { self.cast::<IUnknown>() } {
                         if let Ok(c) = unsafe { ts.AdviseSink(&IID_ITF_THREAD_MGR_EVENT_SINK, &mu) } {
-                            *inner.threadmgr_sink_cookie.lock().unwrap() = c;
+                            *inner.threadmgr_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) = c;
                             alog!("activate_inner: ThreadMgrEventSink armed early cookie={c} (will retry key sink on SetFocus)");
                         }
                     }
@@ -532,7 +542,7 @@ impl TsfInputProcessor_Impl {
                 return Ok(());
             }
         };
-        inner.context.lock().unwrap().replace(ctx.clone());
+        inner.context.lock().unwrap_or_else(|e| e.into_inner()).replace(ctx.clone());
 
         // 3. KeyEventSink 已在 activate 开头(步骤 1a)无条件武装,此处不再重复。
 
@@ -544,7 +554,7 @@ impl TsfInputProcessor_Impl {
         };
         match cookie_res2 {
             Ok(c) => {
-                *inner.threadmgr_sink_cookie.lock().unwrap() = c;
+                *inner.threadmgr_sink_cookie.lock().unwrap_or_else(|e| e.into_inner()) = c;
                 alog!("activate_inner: ThreadMgrEventSink armed cookie={c}");
             }
             Err(e) => {
@@ -557,8 +567,8 @@ impl TsfInputProcessor_Impl {
         //    19045 沉浸式指示器不据此为第三方 TIP 显示中/英(见 conversion_mode.rs 头);
         //    此处写入只为让应用/系统查 conversion mode 时读到对的值。
         {
-            let tid = *inner.client_tid.lock().unwrap();
-            let chinese = *inner.is_chinese_mode.lock().unwrap();
+            let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
+            let chinese = *inner.is_chinese_mode.lock().unwrap_or_else(|e| e.into_inner());
             crate::conversion_mode::set_mode(ptim, tid, chinese);
         }
 
@@ -571,8 +581,8 @@ impl TsfInputProcessor_Impl {
                 inner.pending_mode_change.clone(),
                 inner.is_chinese_punct.clone(),
             );
-            let chinese = *inner.is_chinese_mode.lock().unwrap();
-            let punct = *inner.is_chinese_punct.lock().unwrap();
+            let chinese = *inner.is_chinese_mode.lock().unwrap_or_else(|e| e.into_inner());
+            let punct = *inner.is_chinese_punct.lock().unwrap_or_else(|e| e.into_inner());
             crate::status_bar::show(&crate::status_bar::global_bar_state(), chinese, punct, crate::status_bar::current_script_mode());
         }
 
@@ -665,10 +675,10 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
             crate::status_bar::hide(&crate::status_bar::global_bar_state());
             // 切走/失焦 → 隐藏符号/emoji 面板。
             crate::panels::hide(&crate::panels::global_panel_state());
-            let had_composition = inner.composition.lock().unwrap().is_some();
+            let had_composition = inner.composition.lock().unwrap_or_else(|e| e.into_inner()).is_some();
             if had_composition {
-                let tid = *inner.client_tid.lock().unwrap();
-                let ctx_opt = inner.context.lock().unwrap().clone();
+                let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
+                let ctx_opt = inner.context.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(ctx) = ctx_opt {
                     let st = crate::edit_session::EditSessionState {
                         context: inner.context.clone(),
@@ -683,7 +693,7 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                     );
                 }
             }
-            inner.state.lock().unwrap().pinyin.reset();
+            inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
         }
         Ok(())
     }
@@ -728,34 +738,35 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
             crate::com_class_factory::log_dll_entry(&format!("OnTestKeyDown: vk=0x{:02X} PASS(ctrl/alt down)", vk));
             return Ok(BOOL(0));
         }
-        let (buf_empty, cands_empty, has_next, has_prev, typing) = {
-            let state = self.this.state.lock().unwrap();
+        let (buf_empty, cands_empty, has_next, has_prev) = {
+            let state = self.this.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 state.pinyin.buf.is_empty(),
                 state.pinyin.candidates.is_empty(),
                 state.pinyin.has_next_page(),
                 state.pinyin.has_prev_page(),
-                !state.pinyin.candidates.is_empty(),
             )
         };
         // 2026-09-09(#103 三轮):OnTest 必须与 OnKeyDown 的模式判定一致 — 英文模式标点要放行。
         // 读 IME 中/英模式传给 wants_key_state_full,否则英文模式标点被误吃丢键(记事本无输出)。
-        let chinese_mode = *self.this.is_chinese_mode.lock().unwrap();
+        let chinese_mode = *self.this.is_chinese_mode.lock().unwrap_or_else(|e| e.into_inner());
+        // typing 只由 buffer 决定。旧代码用「候选非空」判 typing：退格删空 buffer 后，
+        // 若引擎对空串仍返回候选（或候选尚未同步清掉），句号就被当翻页键吃掉、下一次
+        // 退格又一边被吃一边放行，TSF 前后矛盾直接丢键。判定统一收进 wants_key_state_full。
+        let _typing = !buf_empty;
         // #104 诊断:Shift+- 出 _ —— 记录 OnTest 时 shift 实时态与各判定量。
         #[cfg(feature = "dllentry_log")]
         if vk == 0xBD || vk == 0x10 {
             crate::com_class_factory::log_dll_entry(&format!(
                 "DIAG OnTest vk=0x{:02X} shift={} chinese_mode={} typing={} has_prev={} buf_empty={} cands_empty={}",
-                vk, shift_is_down(), chinese_mode, typing, has_prev, buf_empty, cands_empty
+                vk, shift_is_down(), chinese_mode, _typing, has_prev, buf_empty, cands_empty
             ));
         }
-        let want = match vk {
-            // 翻页键:打字(有候选)时恒吃 —— OnKeyDown 里翻得动就翻页、翻不动就放行符号,
-            // 两条路都「吃」所以 OnTest 必须报吃,否则 TSF 矛盾丢键(2026-09-02 边界 bug)。
-            // 仅在中文模式:英文模式候选恒空,typing=false,不会进此分支。
-            0x22 | 0xBB | 0x21 | 0xBD | 0xBC | 0xBE if typing && chinese_mode => true,
-            _ => TsfInputProcessor::wants_key_state_full(vk, buf_empty, cands_empty, has_next, has_prev, chinese_mode, shift_is_down()),
-        };
+        // 吃/放行的唯一判定源：OnKeyDown 的特殊键分支调用同一个纯函数，
+        // 不再在这里叠一层单独的 match，避免两处规则漂移。
+        let want = TsfInputProcessor::wants_key_state_full(
+            vk, buf_empty, cands_empty, has_next, has_prev, chinese_mode, shift_is_down(),
+        );
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry(&format!(
             "OnTestKeyDown: vk=0x{:02X} want={} buf_empty={} cands_empty={}", vk, want, buf_empty, cands_empty
@@ -795,7 +806,7 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry(&format!(
             "KEY OnKeyDown vk=0x{:02X} mode={} ctrl={} alt={}",
-            vk, *inner.is_chinese_mode.lock().unwrap(), ctrl_is_down(), alt_is_down()
+            vk, *inner.is_chinese_mode.lock().unwrap_or_else(|e| e.into_inner()), ctrl_is_down(), alt_is_down()
         ));
 
         // 整个数字小键盘区(0x60-0x6F:数字 0x60-0x69 + 运算符 */+-. 0x6A-0x6F)一律放行,
@@ -819,25 +830,30 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
         if is_quick_add_hotkey(vk) {
             // 当前 composition 里打了一半的拼音字母当编码提示(影子输入法的做法)。
             let hint: String = {
-                let st = inner.state.lock().unwrap();
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pinyin.buf.clone()
             };
             // 先把没提交的拼音收尾,否则造词窗口一开,host 里还挂着一截 composition。
+            // Cancel 失败时句柄已由 cancel_composition 放回;不要强行 take,留给 heal 重试。
             if !hint.is_empty() {
-                let tid = *inner.client_tid.lock().unwrap();
-                if let Some(ctx) = TsfInputProcessor::get_active_ctx(pic, inner) {
+                let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
+                let cancel_ok = if let Some(ctx) = TsfInputProcessor::get_active_ctx(pic, inner) {
                     let st = crate::edit_session::EditSessionState {
                         context: inner.context.clone(),
                         composition: inner.composition.clone(),
                         composition_range: inner.composition_range.clone(),
                     };
-                    let _ = crate::edit_session::run_edit_session(
+                    crate::edit_session::run_edit_session(
                         tid, &ctx, st, crate::edit_session::DocOp::CancelComposition,
-                    );
+                    ).is_ok()
+                } else {
+                    false
+                };
+                if cancel_ok {
+                    inner.composition.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    inner.composition_range.lock().unwrap_or_else(|e| e.into_inner()).take();
                 }
-                inner.composition.lock().unwrap().take();
-                inner.composition_range.lock().unwrap().take();
-                inner.state.lock().unwrap().pinyin.reset();
+                inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
                 crate::candidate_window::hide(&crate::candidate_window::global_state());
             }
             crate::quick_add_window::open_with_hint(&hint);
@@ -859,20 +875,20 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
         // 且字母仍走拼音 → 混乱。吃掉由我们独占模式切换。
         if vk == 0x14 {
             let new_mode = {
-                let mut mode = inner.is_chinese_mode.lock().unwrap();
+                let mut mode = inner.is_chinese_mode.lock().unwrap_or_else(|e| e.into_inner());
                 *mode = !*mode;
                 *mode
             };
             #[cfg(feature = "dllentry_log")]
             crate::com_class_factory::log_dll_entry(&format!("CapsLock: is_chinese_mode={}", new_mode));
             // 同步任务栏指示器「中/英」compartment。
-            let ptim = inner.tim.lock().unwrap().clone();
+            let ptim = inner.tim.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(ptim) = ptim {
-                let tid = *inner.client_tid.lock().unwrap();
+                let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
                 crate::conversion_mode::set_mode(&ptim, tid, new_mode);
             }
             // 搜狗联动:切中→中文标点,切英→英文标点(用户仍可按 。/. 按钮单独覆盖)。
-            { *inner.is_chinese_punct.lock().unwrap() = new_mode; }
+            { *inner.is_chinese_punct.lock().unwrap_or_else(|e| e.into_inner()) = new_mode; }
             // 同步悬浮状态条显示(mode + 联动后的 punct)。
             crate::status_bar::refresh(&crate::status_bar::global_bar_state(), new_mode, new_mode, crate::status_bar::current_script_mode());
             return Ok(BOOL::from(true)); // 吃
@@ -882,14 +898,14 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
         // 注(2026-09-01): 此处的 EndComposition 理论上也该走 edit session,但 LangBar
         // AddItem 当前失败(activate_inner 日志 0x80004005),pending_mode_change 永不会被
         // 置 true,此路径实际不可达。待 LangBar 修好后需改为 run_edit_session。
-        if *inner.pending_mode_change.lock().unwrap() {
-            *inner.pending_mode_change.lock().unwrap() = false;
-            if let Some(comp) = inner.composition.lock().unwrap().as_ref() {
+        if *inner.pending_mode_change.lock().unwrap_or_else(|e| e.into_inner()) {
+            *inner.pending_mode_change.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            if let Some(comp) = inner.composition.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = unsafe { comp.EndComposition(TF_DEFAULT_SELECTION) };
             }
-            inner.composition.lock().unwrap().take();
-            inner.composition_range.lock().unwrap().take();
-            inner.state.lock().unwrap().pinyin.reset();
+            inner.composition.lock().unwrap_or_else(|e| e.into_inner()).take();
+            inner.composition_range.lock().unwrap_or_else(|e| e.into_inner()).take();
+            inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
             eprintln!("[prisir_tsf] pending_mode_change applied: composition ended, buffer cleared");
             // 不 return — 继续处理这个键
         }
@@ -903,7 +919,7 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
         }
 
         // ───── 1. 决定当前是英文还是中文模式 ─────
-        let mode = *inner.is_chinese_mode.lock().unwrap();
+        let mode = *inner.is_chinese_mode.lock().unwrap_or_else(|e| e.into_inner());
         let shift_held = shift_is_down(); // 实时查询,不用跟踪状态(防卡死)
         // 2026-09-09 修复(#103 回归):treat_as_english 只应作用于「字母」(Shift+字母=临时英文大写)。
         // 原先标点分支也用它判定(888 行 shift 时直接放行),导致 Shift+,/./? 全出英文符号、
@@ -929,7 +945,7 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                 } else {
                     ch.to_string()
                 };
-                TsfInputProcessor::commit_text(inner, &s);
+                TsfInputProcessor::commit_text(inner, pic, &s);
                 return Ok(BOOL::from(true)); // 吃,不让 TSF 再 forward
             }
             // 中文模式:累积到 PinyinBuffer + 重查候选(纯状态机,不碰 document)
@@ -937,7 +953,7 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
             let display: String;
             let cand_words: Vec<String>;
             {
-                let mut state = inner.state.lock().unwrap();
+                let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 // 引擎冷启动保护(2026-09-02):引擎没建好(query 必返空)时,中文模式下
                 // 字母键直接吃掉,不进 buffer、不写 composition。否则字母经 UpdateComposition
                 // 写进文档、候选却空 → 用户见「切换后打字上字母,等引擎建好才正常」。
@@ -974,18 +990,18 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
             // 用 edit session 建/刷 composition(TSF 规定 document 修改必须在 DoEditSession 里)。
             let ctx_opt = TsfInputProcessor::get_active_ctx(pic, inner);
             if let Some(ctx) = ctx_opt {
-                let tid = *inner.client_tid.lock().unwrap();
+                let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
                 let st = crate::edit_session::EditSessionState {
                     context: inner.context.clone(),
                     composition: inner.composition.clone(),
                     composition_range: inner.composition_range.clone(),
                 };
-                let r = crate::edit_session::run_edit_session(
+                let _r = crate::edit_session::run_edit_session(
                     tid, &ctx, st,
                     crate::edit_session::DocOp::UpdateComposition { display },
                 );
                 #[cfg(feature = "dllentry_log")]
-                crate::com_class_factory::log_dll_entry(&format!("OnKeyDown: edit_session UpdateComposition ok={}", r.is_ok()));
+                crate::com_class_factory::log_dll_entry(&format!("OnKeyDown: edit_session UpdateComposition ok={}", _r.is_ok()));
                 // 候选悬浮窗定位到光标下方并刷新内容。
                 TsfInputProcessor::refresh_candidate_window(tid, &ctx, inner, &cand_words);
             } else {
@@ -1010,9 +1026,19 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
             // 当前页翻不动时**必须放行**(让符号直接上屏),不能落到下面的标点映射 —
             // 否则首页往前翻按出 -、末页往后翻按出 =。仅当 buffer 空(没在打字)才走标点。
             let is_paging_key = matches!(vk, 0xBB | 0xBD | 0xBC | 0xBE);
-            if !shift {
+            // 空 buffer 时不做翻页：残留候选是旧状态，清掉后按标点处理。
+            let typing = {
+                let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.pinyin.buf.is_empty() {
+                    state.pinyin.reset();
+                    false
+                } else {
+                    true
+                }
+            };
+            if !shift && typing {
                 let paged = {
-                    let mut state = inner.state.lock().unwrap();
+                    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     match vk {
                         0xBB | 0xBE => state.pinyin.page_down(),
                         0xBD | 0xBC => state.pinyin.page_up(),
@@ -1020,8 +1046,8 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                     }
                 };
                 if paged {
-                    let (cand_words, cur_page, total_pages) = {
-                        let state = inner.state.lock().unwrap();
+                    let (cand_words, _cur_page, _total_pages) = {
+                        let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                         (
                             state.pinyin.page_slice().iter().map(|c| c.word.clone()).collect::<Vec<_>>(),
                             state.pinyin.page,
@@ -1030,8 +1056,8 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                     };
                     #[cfg(feature = "dllentry_log")]
                     crate::com_class_factory::log_dll_entry(&format!(
-                        "PageTurn: vk=0x{:02X} -> page {}/{} cands={:?}", vk, cur_page, total_pages, cand_words));
-                    let tid = *inner.client_tid.lock().unwrap();
+                        "PageTurn: vk=0x{:02X} -> page {}/{} cands={:?}", vk, _cur_page, _total_pages, cand_words));
+                    let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ctx) = TsfInputProcessor::get_active_ctx(pic, inner) {
                         TsfInputProcessor::refresh_candidate_window(tid, &ctx, inner, &cand_words);
                     }
@@ -1043,12 +1069,12 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                 // 翻页键恒报「吃」→ TSF 认为键被 IME 接管,OnKeyDown 放行 = 键被丢弃。用户
                 // 末页狂按 + 23 次全无反应(以为没翻到底)。改吃掉:OnTest 吃 + OnKeyDown 吃,
                 // 前后一致,键不丢、符号也不上屏(打字中 +- 本就只为翻页)。
-                let has_cands = !inner.state.lock().unwrap().pinyin.candidates.is_empty();
+                let has_cands = !inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.candidates.is_empty();
                 if is_paging_key && has_cands {
                     return Ok(BOOL::from(true)); // 吃掉不动作
                 }
             }
-            let chinese_punct = *inner.is_chinese_punct.lock().unwrap();
+            let chinese_punct = *inner.is_chinese_punct.lock().unwrap_or_else(|e| e.into_inner());
             // #104 诊断:Shift+- 出 _ —— 记录 OnKeyDown 标点分支的关键判定量与映射结果。
             #[cfg(feature = "dllentry_log")]
             if vk == 0xBD {
@@ -1062,14 +1088,14 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                 // 中文双引号开/闭交替(2026-09-09 #103 四轮):map_punct 无状态恒出开引号 ",
                 // 这里按 quote_open_next 翻成开 " / 闭 ",对齐微软拼音 "" 成对。
                 let text_owned: String = if chinese_punct && vk == 0xDE && shift {
-                    let mut q = inner.quote_open_next.lock().unwrap();
+                    let mut q = inner.quote_open_next.lock().unwrap_or_else(|e| e.into_inner());
                     let t = if *q { "\u{201C}".to_string() } else { "\u{201D}".to_string() };
                     *q = !*q;
                     t
                 } else {
                     text.to_string()
                 };
-                TsfInputProcessor::commit_text(inner, &text_owned);
+                TsfInputProcessor::commit_text(inner, pic, &text_owned);
                 #[cfg(feature = "dllentry_log")]
                 crate::com_class_factory::log_dll_entry(&format!("OnKeyDown: punct vk=0x{:02X} -> '{}' (cn_punct={})", vk, text_owned, chinese_punct));
                 return Ok(BOOL::from(true)); // 吃
@@ -1083,11 +1109,11 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
         // 打字中(有候选)留给 digit 分支做候选选择,不抢。OnTest 对数字恒吃(见 wants_key_state_full),
         // 无候选时唯一动作就是这里上屏,故不依赖 buffer 空判断 —— 有候选时本段直接跳过即可。
         if shift_held && !punct_english && (0x30..=0x39).contains(&vk) {
-            let no_cands = inner.state.lock().unwrap().pinyin.candidates.is_empty();
+            let no_cands = inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.candidates.is_empty();
             if no_cands {
-                let chinese_punct = *inner.is_chinese_punct.lock().unwrap();
+                let chinese_punct = *inner.is_chinese_punct.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(text) = TsfInputProcessor::map_punct(vk, true, chinese_punct) {
-                    TsfInputProcessor::commit_text(inner, text);
+                    TsfInputProcessor::commit_text(inner, pic, text);
                     #[cfg(feature = "dllentry_log")]
                     crate::com_class_factory::log_dll_entry(&format!("OnKeyDown: shift+digit vk=0x{:02X} -> '{}'", vk, text));
                     return Ok(BOOL::from(true)); // 吃
@@ -1095,17 +1121,34 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
             }
         }
 
-        // ───── 3. 数字 / 退格 / 空格 / Esc / 回车(中文模式才吃) ─────
-        // wants_key 包含 0x08 / 0x20 / 0x1B / 0x0D / 0x30..=0x39
+        // ───── 3. 数字 / 退格 / 空格 / Esc / 回车 / PgUp / PgDn(中文模式才吃) ─────
+        // wants_key 包含 0x08 / 0x20 / 0x1B / 0x0D / 0x21 / 0x22 / 0x30..=0x39。
+        // 0x21/0x22 以前只在 OnTest 里被当翻页键吃掉，OnKeyDown 却没有分支处理 →
+        // 用户按 PgUp/PgDn 永远没反应，这是另一个「吃放不一致」丢键点。
         if TsfInputProcessor::wants_key(vk) {
-            if treat_letter_english {
-                // 英文模式空格/退格/Esc 不做特殊处理 — 透传给 PinyinBuffer 也无意义。
-                // 直接放行让 TSF forward 给 app。
+            // 吃/放行必须与 OnTestKeyDown 用同一个纯函数判定。旧代码用含 shift 的
+            // treat_letter_english：Shift+退格/空格/Esc/回车在 OnTest 报吃、这里放行，
+            // TSF 直接丢键。现在统一走 wants_key_state_full。
+            let (buf_empty, cands_empty, has_next, has_prev) = {
+                let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    state.pinyin.buf.is_empty(),
+                    state.pinyin.candidates.is_empty(),
+                    state.pinyin.has_next_page(),
+                    state.pinyin.has_prev_page(),
+                )
+            };
+            if !TsfInputProcessor::wants_key_state_full(
+                vk, buf_empty, cands_empty, has_next, has_prev, mode, shift_held,
+            ) {
+                #[cfg(feature = "dllentry_log")]
+                crate::com_class_factory::log_dll_entry(&format!(
+                    "OnKeyDown: vk=0x{:02X} PASS(shared decide)", vk));
                 return Ok(BOOL(0));
             }
             let result = TsfInputProcessor::handle_special(vk, inner);
             let ctx_opt = TsfInputProcessor::get_active_ctx(pic, inner);
-            let tid = *inner.client_tid.lock().unwrap();
+            let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
             match result {
                 SpecialResult::Passthrough => {
                     // buffer 空、无候选。数字键在中文模式被 OnTest 恒吃(配合 2c 段),
@@ -1115,7 +1158,7 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                     if (0x30..=0x39).contains(&vk) {
                         if let Some(d) = char::from_u32(vk as u32) {
                             let s = d.to_string();
-                            TsfInputProcessor::commit_text(inner, &s);
+                            TsfInputProcessor::commit_text(inner, pic, &s);
                             #[cfg(feature = "dllentry_log")]
                             crate::com_class_factory::log_dll_entry(&format!("OnKeyDown: digit commit '{}'", s));
                         }
@@ -1129,11 +1172,11 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                     // P2 简繁(2026-11-16):上屏前转换。引擎开关关着时原样返回,
                     // 所以这里无条件调用即可,不需要在本侧再存一份状态。
                     let text = {
-                        let h = inner.state.lock().unwrap().engine_handle();
+                        let h = inner.state.lock().unwrap_or_else(|e| e.into_inner()).engine_handle();
                         crate::ffi::to_trad(h, &text)
                     };
                     // 上屏:edit session 里 InsertTextAtSelection + EndComposition
-                    if let Some(ctx) = ctx_opt {
+                    let committed = if let Some(ctx) = ctx_opt {
                         let st = crate::edit_session::EditSessionState {
                             context: inner.context.clone(),
                             composition: inner.composition.clone(),
@@ -1145,15 +1188,21 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                         );
                         #[cfg(feature = "dllentry_log")]
                         crate::com_class_factory::log_dll_entry(&format!("OnKeyDown: edit_session Commit '{}' ok={}", text, r.is_ok()));
+                        r.is_ok()
+                    } else {
+                        false
+                    };
+                    // 只有真正提交成功才清缓冲；失败时保留拼音，避免用户已经看见的
+                    // 候选/已输入字母被无声吞掉（host 拒绝写锁时尤其常见）。
+                    if committed {
+                        inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
+                        crate::candidate_window::hide(&crate::candidate_window::global_state());
                     }
-                    // 提交后清空拼音缓冲 + 隐藏候选窗
-                    inner.state.lock().unwrap().pinyin.reset();
-                    crate::candidate_window::hide(&crate::candidate_window::global_state());
                 }
                 SpecialResult::Repage => {
                     // 翻页:候选页变了,buffer/composition 不动,只重刷候选窗。
                     let cand_words = {
-                        let state = inner.state.lock().unwrap();
+                        let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                         state.pinyin.page_slice().iter().map(|c| c.word.clone()).collect::<Vec<_>>()
                     };
                     if let Some(ctx) = ctx_opt {
@@ -1164,7 +1213,7 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                     // 退格删字母 / Esc 清空:buffer 变了。空 buffer → EndComposition + 隐藏候选窗;
                     // 非空 → 重刷 composition(只放纯 buffer)+ 刷新候选窗。
                     let (display, cand_words, buf_empty) = {
-                        let state = inner.state.lock().unwrap();
+                        let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                         (
                             state.pinyin.buf.clone(),
                             state.pinyin.page_slice().iter().map(|c| c.word.clone()).collect::<Vec<_>>(),
@@ -1183,12 +1232,12 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
                             // 残留在 range 里被 finalize 进文档,需多按一次退格。CancelComposition 先清文本。
                             // 2026-09-02 回删删空失败根因:失败不再静默吞。RequestEditSession 拿不到
                             // 写锁时 session 不执行,composition 残留 → 用户以为 z 删不掉。记日志暴露。
-                            let r = crate::edit_session::run_edit_session(
+                            let _r = crate::edit_session::run_edit_session(
                                 tid, &ctx, st,
                                 crate::edit_session::DocOp::CancelComposition,
                             );
                             #[cfg(feature = "dllentry_log")]
-                            if r.is_err() {
+                            if _r.is_err() {
                                 crate::com_class_factory::log_dll_entry(
                                     "OnKeyDown: CancelComposition FAILED (composition NOT cleared!)");
                             }
@@ -1270,9 +1319,9 @@ impl ITfThreadMgrEventSink_Impl for TsfInputProcessor_Impl {
             // 结束未上屏的 composition(zi 等),残留拼音随 composition 丢弃。
             // 2026-09-02 用 CancelComposition(先清空 range 再 End)而非 EndComposition(提交),
             // 否则 zi 会被 finalize 进记事本(用户:切走后 zi 应消失,不该留下)。
-            if inner.composition.lock().unwrap().is_some() {
-                let tid = *inner.client_tid.lock().unwrap();
-                let ctx_opt = inner.context.lock().unwrap().clone();
+            if inner.composition.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
+                let ctx_opt = inner.context.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(ctx) = ctx_opt {
                     let st = crate::edit_session::EditSessionState {
                         context: inner.context.clone(),
@@ -1285,7 +1334,7 @@ impl ITfThreadMgrEventSink_Impl for TsfInputProcessor_Impl {
                     );
                 }
             }
-            inner.state.lock().unwrap().pinyin.reset();
+            inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
             return Ok(());
         }
         let Some(dm) = pdimfocus else {
@@ -1295,7 +1344,7 @@ impl ITfThreadMgrEventSink_Impl for TsfInputProcessor_Impl {
             // 只更新 context 句柄(OnKeyDown 拿 composition 用)。
             // **不在此重装 KeyEventSink**: key sink 是 threadmgr 级,activate_inner 已装在
             // ptim 上,threadmgr 不变无需重订。此处再装到 ctx 上会返 0x80040202(见 activate_inner 注释)。
-            inner.context.lock().unwrap().replace(ctx);
+            inner.context.lock().unwrap_or_else(|e| e.into_inner()).replace(ctx);
         }
         // 2026-09-03 修「点桌面悬浮栏消失后回不来」:pdimfocus=Some(焦点回到本进程文档)时
         // 重建悬浮状态条。失焦分支(none)里 status_bar::hide 是销毁窗口(2026-09-01 起),
@@ -1307,12 +1356,12 @@ impl ITfThreadMgrEventSink_Impl for TsfInputProcessor_Impl {
                 inner.pending_mode_change.clone(),
                 inner.is_chinese_punct.clone(),
             );
-            let chinese = *inner.is_chinese_mode.lock().unwrap();
-            let punct = *inner.is_chinese_punct.lock().unwrap();
+            let chinese = *inner.is_chinese_mode.lock().unwrap_or_else(|e| e.into_inner());
+            let punct = *inner.is_chinese_punct.lock().unwrap_or_else(|e| e.into_inner());
             crate::status_bar::show(&crate::status_bar::global_bar_state(), chinese, punct, crate::status_bar::current_script_mode());
         }
         // 切焦点时清空拼音缓冲(否则可能把旧窗口的拼音串写到新窗口)
-        inner.state.lock().unwrap().pinyin.reset();
+        inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
         Ok(())
     }
 
@@ -1348,9 +1397,9 @@ impl ITfCompositionSink_Impl for TsfInputProcessor_Impl {
         _pcomposition: Option<&ITfComposition>,
     ) -> Result<()> {
         let inner = &self.this;
-        inner.composition.lock().unwrap().take();
-        inner.composition_range.lock().unwrap().take();
-        inner.state.lock().unwrap().pinyin.reset();
+        inner.composition.lock().unwrap_or_else(|e| e.into_inner()).take();
+        inner.composition_range.lock().unwrap_or_else(|e| e.into_inner()).take();
+        inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
         eprintln!("[prisir_tsf] OnCompositionTerminated: cleared local composition handles");
         Ok(())
     }
@@ -1361,29 +1410,24 @@ impl ITfCompositionSink_Impl for TsfInputProcessor_Impl {
 // ──────────────────────────────────────────────────────────────────────
 
 impl TsfInputProcessor {
-    /// 哪些键是我们要拦截的(VK 集合)。
-    /// 字母 / 数字 / 退格 / 空格 / Esc 都吃,其它键(Win/Ctrl/Alt/方向键/F1-F12...)放行。
-    /// **注: Shift (0x10) 不在 wants_key 里 — 我们单独在 OnKeyDown 入口捕获它**,
-    ///     走"吃"路径(让 OnKeyUp 也被调)而不是"透传"。
-    /// 决定是否吃某个键。**必须与 OnKeyDown 实际处理完全一致**——
-    /// 否则 OnTestKeyDown 报 want=true 但 OnKeyDown 放行,TSF 前后矛盾把键丢弃
-    /// (2026-09-01 实测:退格 buffer 空时 OnTest 报吃、OnKeyDown 放行 → 按键全无效)。
+    /// 决定是否吃某个键。OnTestKeyDown 与 OnKeyDown 的特殊键分支共用
+    /// `wants_key_state_full`，这是避免 TSF 丢键的唯一判定源。
     ///
-    /// 规则:
-    ///   - 字母 a-z / Shift / CapsLock:总是吃(打字 / 临时英文 / 模式切换)。
-    ///   - 退格 / 空格 / Esc / 数字:仅当**在打字**(buffer 非空 或 有候选)才吃;
-    ///     buffer 空时放行,让退格删文档、空格/数字/Esc 归 app。
+    /// 规则：
+    ///   - 字母 a-z / Shift / CapsLock：总是吃。
+    ///   - 退格 / 空格 / Esc / 回车：仅中文模式且 buffer 非空才吃。
+    ///     **只看 buffer，不看候选**：空 buffer + 残留候选是历史丢键根源。
+    ///   - 数字：中文模式恒吃（无候选时上屏数字本身），英文模式放行。
+    ///   - PgUp/PgDn：中文模式、未按 Shift、buffer 非空且真有目标页才吃。
+    ///   - OEM 标点：仅中文模式吃，Shift 上档由 map_punct 处理。
     pub(crate) fn wants_key_state(vk: u16, buf_empty: bool, cands_empty: bool) -> bool {
-        // 无实时模式的旧调用点:按中文模式(chinese_mode=true)给 OEM 标点,与历史行为一致。
-        // 实时路径(OnTestKeyDown)走 wants_key_state_full 并传真实 chinese_mode。
+        // 无实时模式的旧调用点：按中文模式给 OEM 标点，与历史行为一致。
         Self::wants_key_state_full(vk, buf_empty, cands_empty, false, false, true, false)
     }
 
-    /// 完整版:额外传 has_next/has_prev 决定翻页键吃不吃(翻页仅在有目标页时吃,
-    /// 与 handle_special 的 page_down/page_up 判定严格一致,避免 OnTest/OnKeyDown 矛盾)。
-    /// shift 用于区分 0xBB/0xBD 的「翻页」与「标点(全角上档)」两种角色 —— OnKeyDown 翻页块
-    /// 有 `if !shift`(shift 时不翻页、走 map_punct 出 ￥/—— 等),OnTest 必须一致,否则
-    /// shift+0xBD 翻页臂 has_prev=false 放行、而 OnKeyDown 想 commit —— = 吃放矛盾丢键。
+    /// 完整判定：`has_next/has_prev` 决定翻页键有没有目标页；
+    /// `shift` 用于区分 0xBB/0xBD 的「翻页」与「标点上档」两种角色。
+    /// 保持平铺 match 臂，不叠 guard + 宽 OR 臂（规避历史上的 rustc release 错编）。
     pub fn wants_key_state_full(
         vk: u16,
         buf_empty: bool,
@@ -1393,16 +1437,14 @@ impl TsfInputProcessor {
         chinese_mode: bool,
         shift: bool,
     ) -> bool {
-        // 2026-09-09(#104 五轮)rustc 1.95 release 错编实锤:原先用「带 guard 的 OR 模式臂
-        // (0x21 | 0xBD if chinese_mode => has_prev)+ 后续宽 OR 臂(0xBA|...|0xBD|... => chinese_mode)」
-        // 的组合,release 下 wants_key_state_full(0xBD, ..., chinese_mode=true) 实测返 false
-        // (VM ActivateEx 指纹 vkBDwant=false),0xBD 错走翻页臂 has_prev=false,到不了 OEM 臂 →
-        // OnTest 放行 Shift+- → 系统画 _。与 #104 双 match 同属本编译器版本对「guard arm + 多重
-        // OR 模式 + 宽臂」的错编。根治:0xBB/0xBD 用**平铺无 guard**的臂显式分开翻页/标点两角色。
-        if chinese_mode && !shift {
+        // 保留参数以兼容调用点；「是否在打字」只由 buffer 决定，候选可能滞后于 buffer。
+        let _ = cands_empty;
+
+        // 翻页：只有在中文模式、未按 Shift、buffer 非空且真有目标页时才吃。
+        // 这里与 handle_special 的 page_down/page_up 返回值严格一致；
+        // PgUp/PgDn 以前被 OnTest 吃掉但 OnKeyDown 没有分支处理，属于确定的丢键点。
+        if chinese_mode && !shift && !buf_empty {
             let paging = match vk {
-                // 翻页键(仅未按 shift 时;shift 按下走下面标点臂出全角上档):
-                // PgDn/+ 有下一页才吃,PgUp/- 有上一页才吃。OnKeyDown 翻页块 if !shift 一致。
                 0x22 | 0xBB => has_next,
                 0x21 | 0xBD => has_prev,
                 _ => false,
@@ -1410,30 +1452,18 @@ impl TsfInputProcessor {
             if paging {
                 return true;
             }
-            // 翻不动(has_next/has_prev=false)则落空,继续走下面 OEM 标点臂 —— 0xBB/0xBD 在其中。
         }
+
         match vk {
-            0x41..=0x5A => true,           // A-Z 总是吃
-            0x10 => true,                  // Shift
-            0x14 => true,                  // CapsLock
-            0x08 | 0x20 | 0x1B | 0x0D | 0x30..=0x39 => {
-                // 打字中(buffer 非空 或 有候选):吃 — 退格删字母/空格选候选/数字选候选。
-                if !(buf_empty && cands_empty) {
-                    return true;
-                }
-                // buffer 空:退格/空格/Esc/回车 放行(删文档/归 app)。
-                // 数字键在中文模式**恒吃**(不论 shift):OnKeyDown 对 shift+数字上屏中文符号(2c 段)、
-                // 对普通数字 commit 半角数字 —— 两条路都「吃」,OnTest 必须报吃,否则又成
-                // OnTest 放/OnKeyDown 吃的矛盾丢键(2026-09-09 #103 四轮)。英文模式数字仍放行。
-                matches!(vk, 0x30..=0x39) && chinese_mode
+            0x41..=0x5A | 0x10 | 0x14 => true, // A-Z / Shift / CapsLock
+            0x08 | 0x20 | 0x1B | 0x0D => chinese_mode && !buf_empty,
+            0x30..=0x39 => chinese_mode,
+            // OEM 标点（含 0xBB/0xBD/0xBC/0xBE）：中文模式恒吃。
+            // 翻不动时 OnKeyDown 吃掉不动作；Shift 时走 map_punct 上档，二者都吃。
+            0xBA | 0xBB | 0xBC | 0xBD | 0xBE | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE => {
+                chinese_mode
             }
-            // OEM 标点键:仅中文模式吃(做中/英标点映射),英文模式必须放行让系统出 ASCII。
-            // 2026-09-09(#103 三轮)根因:原先此处无视模式恒吃(true),而 OnKeyDown 在英文模式
-            // 对标点 return 放行 → OnTest 吃 / OnKeyDown 放,前后矛盾,TSF 直接丢键 →
-            // 记事本英文模式所有非数字标点「无输出」。改按 chinese_mode 判定,与 OnKeyDown 对齐。
-            // 0xBC(,)/0xBE(.) 在中文模式有候选时兼作翻页(外挂式习惯)。
-            // shift+0xBB/0xBD 在中文模式也吃(走 map_punct 出 ￥/——),由上面 early-return 之外的此臂覆盖。
-            0xBA | 0xBB | 0xBC | 0xBD | 0xBE | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE => chinese_mode,
+            // 0x21/0x22（PgUp/PgDn）只有上面的 paging 分支会吃；翻不动就放行给宿主滚动。
             _ => false,
         }
     }
@@ -1495,7 +1525,9 @@ impl TsfInputProcessor {
     pub(crate) fn wants_key(vk: u16) -> bool {
         matches!(
             vk,
-            0x08 | 0x20 | 0x1B | 0x0D | 0x14 | 0x30..=0x39 | 0x41..=0x5A
+            0x08 | 0x20 | 0x1B | 0x0D
+                | 0x21 | 0x22 // PgUp / PgDn：OnTest 会吃，OnKeyDown 必须真处理
+                | 0x14 | 0x30..=0x39 | 0x41..=0x5A
         )
     }
 
@@ -1505,7 +1537,14 @@ impl TsfInputProcessor {
         pic: Option<&ITfContext>,
         inner: &TsfInputProcessor,
     ) -> Option<ITfContext> {
-        pic.cloned().or_else(|| inner.context.lock().unwrap().clone())
+        // TSF 传入的 pic 是权威当前上下文；同步回缓存，避免 edit_session 里
+        // 仍用旧 context 做 SetSelection/Commit，而按键判定用的是新 context。
+        if let Some(ctx) = pic {
+            *inner.context.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+            Some(ctx.clone())
+        } else {
+            inner.context.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
     }
 
     /// 自愈:IME 认为「没在打字」,但 host 侧 composition 还挂着 → 收尾掉。
@@ -1525,19 +1564,19 @@ impl TsfInputProcessor {
     /// 返 true = 确实清理了一个残留 composition。
     pub(crate) fn heal_stale_composition(pic: Option<&ITfContext>, inner: &TsfInputProcessor) -> bool {
         {
-            let st = inner.state.lock().unwrap();
+            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             // 还在打字(pinyin 缓冲或候选非空)→ 这是真 composition,不许动。
             if !st.pinyin.buf.is_empty() || !st.pinyin.candidates.is_empty() {
                 return false;
             }
         }
-        if inner.composition.lock().unwrap().is_none() {
+        if inner.composition.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             return false;
         }
         let Some(ctx) = TsfInputProcessor::get_active_ctx(pic, inner) else {
             return false;
         };
-        let tid = *inner.client_tid.lock().unwrap();
+        let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
         let st = crate::edit_session::EditSessionState {
             context: inner.context.clone(),
             composition: inner.composition.clone(),
@@ -1545,11 +1584,21 @@ impl TsfInputProcessor {
         };
         // 用 EndComposition 而不是 Cancel:host 侧留着一份空的/已提交的 composition 时,
         // End 是唯一能让 host 干净退出的动作;Cancel 在部分 host 上会连带撤销提交内容。
-        let _ = crate::edit_session::run_edit_session(
+        let r = crate::edit_session::run_edit_session(
             tid, &ctx, st, crate::edit_session::DocOp::EndComposition,
         );
-        inner.composition.lock().unwrap().take();
-        inner.composition_range.lock().unwrap().take();
+        // 关键回归(相对 2026-11-25):失败时 end_composition 已把句柄放回等下次重试,
+        // 这里若再无条件 take(),句柄丢光而 host 仍卡在 composition → 退格/标点永久无反应,
+        // 必须选中文字才能解(用户 2026-11-28 复现的中英穿插卡死)。
+        // 成功时 end_composition 已 take;这里再清一次作兜底即可。
+        if r.is_err() {
+            #[cfg(feature = "dllentry_log")]
+            crate::com_class_factory::log_dll_entry(
+                "heal_stale_composition: EndComposition FAIL,句柄保留等下次按键重试");
+            return false;
+        }
+        inner.composition.lock().unwrap_or_else(|e| e.into_inner()).take();
+        inner.composition_range.lock().unwrap_or_else(|e| e.into_inner()).take();
         crate::candidate_window::hide(&crate::candidate_window::global_state());
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry("heal_stale_composition: 清理了残留 composition");
@@ -1559,7 +1608,14 @@ impl TsfInputProcessor {
     /// 处理非字母的"特殊键"——数字键选候选 / 空格选首位候选 / 退格删字符 / Esc 清空。
     /// 返回 Commit 上屏 / Handled 刷新了 buffer / Passthrough 放行给 app。
     pub(crate) fn handle_special(vk: u16, inner: &TsfInputProcessor) -> SpecialResult {
-        let mut state = inner.state.lock().unwrap();
+        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 防御：buffer 空时任何残留候选都是旧状态（退格删空、提交失败、焦点切换都可能留下）。
+        // 不清掉会让下一键的 OnTest/OnKeyDown 依据陈旧候选做出错误决定。
+        if state.pinyin.buf.is_empty()
+            && matches!(vk, 0x08 | 0x20 | 0x1B | 0x0D | 0x21 | 0x22 | 0x30..=0x39)
+        {
+            state.pinyin.reset();
+        }
         match vk {
             0x0D => {
                 // 回车(2026-09-04 微软拼音式):有拼音缓冲 → 把已输入字母原样上屏(不选候选),
@@ -1575,6 +1631,13 @@ impl TsfInputProcessor {
             0x08 => {
                 // 退格:buffer 非空 → 删字母吃键;buffer 空 → 放行给记事本删文档。
                 if state.pinyin.on_backspace() {
+                    // 删空后绝对不要再拿空串查引擎：引擎对空串可能给出默认候选，
+                    // 于是「空 buffer + 非空候选」让 OnTest 吃退格/句号、OnKeyDown 放行/空转，
+                    // TSF 收到矛盾信号直接丢键（用户表现为标点、退格偶尔全死）。
+                    if state.pinyin.buf.is_empty() {
+                        state.pinyin.reset();
+                        return SpecialResult::Handled;
+                    }
                     let h = state.engine_handle();
                     #[cfg(feature = "dllentry_log")]
                     let t0 = std::time::Instant::now();
@@ -1661,7 +1724,7 @@ impl TsfInputProcessor {
                     // 时退化为 self.page(当前页)。
                     let cand_page = {
                         let cs = crate::candidate_window::global_state();
-                        let g = cs.lock().unwrap();
+                        let g = cs.lock().unwrap_or_else(|e| e.into_inner());
                         let s = g.borrow();
                         if !s.candidates.is_empty() { s.page } else { state.pinyin.page }
                     };
@@ -1704,7 +1767,7 @@ impl TsfInputProcessor {
         let state = crate::candidate_window::global_state();
         // 横排单行(2026-09-03):传全量候选 + row_offset(可视区首的全量索引)。
         let (all_words, page, row_offset) = {
-            let st = inner.state.lock().unwrap();
+            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 st.pinyin.candidates.iter().map(|c| c.word.clone()).collect::<Vec<_>>(),
                 st.pinyin.page,
@@ -1726,24 +1789,26 @@ impl TsfInputProcessor {
             .iter()
             .map(|w| crate::candidate_window::CandItem { word: w.clone() })
             .collect();
-        let buf = { inner.state.lock().unwrap().pinyin.buf.clone() };
+        let buf = { inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.buf.clone() };
         crate::candidate_window::update(&state, &buf, items, row_offset, 0, x, y, page);
     }
 
     /// 调 ITfInsertAtSelection::InsertTextAtSelection 把 text 写到当前 context。
     /// UTF-16 编码由 `&[u16]` 承载(windows-rs 0.58 签名)。
-    pub(crate) fn commit_text(inner: &TsfInputProcessor, text: &str) {
-        let ctx = {
-            let g = inner.context.lock().unwrap();
-            g.clone()
-        };
-        let Some(ctx) = ctx else {
+    /// 返回 true = 文本确实提交成功。失败时保留拼音缓冲，不把用户输入无声吞掉。
+    pub(crate) fn commit_text(
+        inner: &TsfInputProcessor,
+        pic: Option<&ITfContext>,
+        text: &str,
+    ) -> bool {
+        // 优先用 TSF 本次给的 context，不再只读缓存的 inner.context。
+        let Some(ctx) = TsfInputProcessor::get_active_ctx(pic, inner) else {
             eprintln!("[prisir_tsf] commit_text: no context");
             #[cfg(feature = "dllentry_log")]
             crate::com_class_factory::log_dll_entry("commit_text: no context");
-            return;
+            return false;
         };
-        let tid = *inner.client_tid.lock().unwrap();
+        let tid = *inner.client_tid.lock().unwrap_or_else(|e| e.into_inner());
         let st = crate::edit_session::EditSessionState {
             context: inner.context.clone(),
             composition: inner.composition.clone(),
@@ -1758,12 +1823,14 @@ impl TsfInputProcessor {
                 eprintln!("[prisir_tsf] committed: {text}");
                 #[cfg(feature = "dllentry_log")]
                 crate::com_class_factory::log_dll_entry(&format!("commit_text: '{}' OK", text));
-                inner.state.lock().unwrap().pinyin.reset();
+                inner.state.lock().unwrap_or_else(|e| e.into_inner()).pinyin.reset();
+                true
             }
             Err(e) => {
                 eprintln!("[prisir_tsf] commit_text edit session failed: {e}");
                 #[cfg(feature = "dllentry_log")]
                 crate::com_class_factory::log_dll_entry(&format!("commit_text: '{}' FAIL {e}", text));
+                false
             }
         }
     }
@@ -1823,5 +1890,30 @@ mod punct_map_tests {
         // 英文模式:0xBD 一律放行(系统出 -/_)
         assert!(!T::wants_key_state_full(0xBD, true, true, false, false, false, true));
         assert!(!T::wants_key_state_full(0xBD, true, true, false, false, false, false));
+    }
+
+    // 回归：空 buffer + 残留候选不得再让退格/句号被吃；Shift 也不得让特殊键
+    // 在 OnTest 报吃、OnKeyDown 放行；PgUp/PgDn 有目标页才吃。
+    #[test]
+    fn shared_decision_empty_buffer_and_shift() {
+        // buf 空但候选非空（陈旧状态）：退格/空格/Esc/回车/句号一律放行。
+        assert!(!T::wants_key_state_full(0x08, true, false, false, false, true, false));
+        assert!(!T::wants_key_state_full(0x20, true, false, false, false, true, false));
+        assert!(!T::wants_key_state_full(0x1B, true, false, false, false, true, false));
+        assert!(!T::wants_key_state_full(0x0D, true, false, false, false, true, false));
+        // 句号本身仍是中文标点，空 buffer 时也应吃（只是不再被误判为翻页键）。
+        assert!(T::wants_key_state_full(0xBE, true, false, false, false, true, false));
+        // PgUp/PgDn：有 buffer 且有目标页才吃；没有目标页就放行给宿主滚动。
+        assert!(T::wants_key_state_full(0x21, false, false, false, true, true, false));
+        assert!(T::wants_key_state_full(0x22, false, false, true, false, true, false));
+        assert!(!T::wants_key_state_full(0x21, false, false, false, false, true, false));
+        assert!(!T::wants_key_state_full(0x21, true, false, false, true, true, false));
+        // Shift+退格在中文打字中必须吃（旧代码这里放行导致丢键）。
+        assert!(T::wants_key_state_full(0x08, false, false, false, false, true, true));
+        // 英文模式特殊键和数字都可放行。
+        assert!(!T::wants_key_state_full(0x08, false, false, false, false, false, false));
+        assert!(!T::wants_key_state_full(0x30, true, true, false, false, false, false));
+        // 中文模式数字恒吃（空 buffer 时上屏数字本身）。
+        assert!(T::wants_key_state_full(0x30, true, true, false, false, true, false));
     }
 }
