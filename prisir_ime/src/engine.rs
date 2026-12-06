@@ -1,11 +1,13 @@
 //! 候选词引擎(移植 engine.py):切分 → 单字+词组+混拼合并排序 → DP 整句智能首选。
 //! 逻辑同源 Python,词库经 db.rs 读 ciku.db,前缀查询走 trie.rs 内存索引。
 
+use crate::context_buffer::CommitBuffer;
 use crate::db::CikuDb;
 use crate::syllable::Syllables;
 use crate::trie::MemoryIndex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// 索引缓存格式版本:序列化结构变更时 +1,旧缓存自动失效重建。
 /// v2: trie 节点增加 top1(单字)通道,旧 v1 缓存无此字段,必须重建。
@@ -19,6 +21,47 @@ const FUZZY_DEMOTE: i64 = 1_000_000;
 
 /// 白名单加权量:白名单词在同等权重下排更前(对齐 Python professional_corrector 逻辑)。
 const WHITELIST_BONUS: i64 = 10_000_000;
+
+/// R1 词级重排强度(与 C ABI `prisir_ime_rerank_strength` 数值一致)。
+/// 关=0 不做任何重排;弱=1 只在权重同档时打破平局;强=2 允许跨档前移(受常用字保护约束)。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RerankStrength {
+    Off = 0,
+    Weak = 1,
+    Strong = 2,
+}
+
+impl RerankStrength {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => RerankStrength::Weak,
+            2 => RerankStrength::Strong,
+            _ => RerankStrength::Off,
+        }
+    }
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// 常用字保护白名单:这些字永不因 bigram 加权掉出候选首屏。
+/// 取自方案第四节:搜狗投诉里最典型的一条是「想打『是』却总给『事』,
+/// 还得翻页」。这些字是高频功能词/代词,一旦被挤走用户会立即感知。
+const PROTECTED_HEAD_CHARS: &[char] = &[
+    '的', '了', '是', '在', '我', '不', '有', '和', '就', '人', '都', '一', '你', '他',
+];
+
+/// R1 octagram 式打分的句尾助词表(借鉴 librime-octagram 的 rear_penalty):
+/// 这些字出现在候选词末尾时,说明该词常用作句尾,给一点点加权——
+/// 但只在已有 bigram 支持的候选上生效(无支持时不凭空加分)。
+const REAR_PARTICLES: &[char] = &['了', '的', '吗', '呢', '吧', '啊', '呀', '哦', '嘛', '啦'];
+
+/// R2 短语级常量(对齐方案第五节 + librime-predict 的三元约束):
+/// 短语最短 2 字、最长 6 字;同一短语 30s 内不重复推;命中次数低于阈值不显示(宁缺勿错)。
+const PHRASE_MIN_CHARS: usize = 2;
+const PHRASE_MAX_CHARS: usize = 6;
+const PHRASE_MIN_COUNT: i64 = 2;
+const PHRASE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 索引缓存头部(自描述,校验用)。后接 bincode 序列化的 MemoryIndex。
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -78,6 +121,31 @@ pub struct ImeEngine {
     /// P2 简繁输出模式：0=原样 1=简→繁 2=繁→简。
     /// 默认 0,可由 `<词库目录>/traditional.txt` 或 FFI 设置。
     pub script_mode: std::sync::atomic::AtomicU8,
+    /// R1 词级重排强度(关/弱/强)。Atomic 是为 FFI 只拿 &ImeEngine 又能运行时切换。
+    /// 默认 Weak(方案第八节:词序加权默认开、弱)。
+    pub rerank_strength: AtomicU8,
+    /// R1 commit 自缓冲:记录最近上屏文本,提供上下文尾字。失效判定见 context_buffer。
+    pub commit_buffer: std::sync::Mutex<CommitBuffer>,
+    /// R2 短语联想开关。默认开(方案第八节)。
+    pub phrase_enabled: AtomicU8,
+    /// R2 每次最多推几条短语(1-3),对应 librime-predict 的 max_candidates。
+    pub phrase_max_candidates: AtomicU8,
+    /// R2 最多连续推几次(0=不限),对应 librime-predict 的 max_iterations。
+    pub phrase_max_iterations: AtomicU8,
+    /// R2 状态:30s 去重 + 连续采纳计数。Mutex 因为 FFI 只拿 &ImeEngine。
+    pub phrase_state: std::sync::Mutex<PhraseState>,
+    /// 编码层/词典层解耦(2026-12-05):输入编码 → 全拼检索码的可插拔变换。
+    /// 默认 Identity(原样),对现有拼音/五笔零影响。Mutex 因为 FFI 只拿 &ImeEngine。
+    pub spelling: std::sync::Mutex<crate::spelling::SpellingScheme>,
+}
+
+/// R2 短语联想运行时状态(纯内存,重启即清)。
+#[derive(Debug, Default)]
+pub struct PhraseState {
+    /// 上次推出的短语与时间,用于 30s 内不重复推。
+    pub last_shown: Option<(String, std::time::Instant)>,
+    /// 连续被采纳的次数;达到 max_iterations 后暂停,直到用户选了普通候选才清零。
+    pub consecutive: u8,
 }
 
 /// P2 简繁输出模式。数值与 C ABI `prisir_ime_script` 一致。
@@ -157,6 +225,17 @@ impl ImeEngine {
             fuzzy_rules: Vec::new(),
             punct_state: std::sync::Mutex::new(crate::punct::PunctState::default()),
             script_mode: std::sync::atomic::AtomicU8::new(0),
+            // 2026-12-06:默认改 Off(原为 Weak)。理由见 RerankStrength 文档:
+            // Weak 只在"相邻权重精确相等"时才有动作(真实词库几乎不成立),
+            // Strong 只要 1 次 bigram 就能顶过上百倍权重差 —— 两者都不适合做默认。
+            // 词频前移交给个人词频闭环(渐进、线性、可预期)。
+            rerank_strength: AtomicU8::new(RerankStrength::Off.as_i32() as u8),
+            commit_buffer: std::sync::Mutex::new(CommitBuffer::new()),
+            phrase_enabled: AtomicU8::new(1),
+            phrase_max_candidates: AtomicU8::new(3),
+            phrase_max_iterations: AtomicU8::new(2),
+            phrase_state: std::sync::Mutex::new(PhraseState::default()),
+            spelling: std::sync::Mutex::new(crate::spelling::SpellingScheme::identity()),
         })
     }
 
@@ -384,6 +463,161 @@ impl ImeEngine {
     pub fn punct_reset(&self) {
         let mut st = self.punct_state.lock().unwrap_or_else(|e| e.into_inner());
         st.reset();
+    }
+
+    // ── R1 词级重排 API(2026-12-05)──────────────────────────────────
+
+    /// 设置候选重排强度(关/弱/强)。运行时可切,atomic 无锁。
+    pub fn set_rerank_strength(&self, s: RerankStrength) {
+        self.rerank_strength.store(s.as_i32() as u8, Ordering::Relaxed);
+    }
+
+    pub fn rerank_strength(&self) -> RerankStrength {
+        RerankStrength::from_i32(self.rerank_strength.load(Ordering::Relaxed) as i32)
+    }
+
+    /// commit 上屏文本 → 写入自缓冲。平台层在每次成功上屏后调用。
+    /// 只有中文候选上屏才应传入;英文/数字直通不要传(避免污染语境)。
+    pub fn on_commit(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Ok(mut buf) = self.commit_buffer.lock() {
+            buf.push(text);
+        }
+    }
+
+    /// 缓冲失效。平台层在:光标移动、切换输入框/应用、失焦时调用。
+    pub fn invalidate_context(&self, reason: crate::context_buffer::InvalidateReason) {
+        if let Ok(mut buf) = self.commit_buffer.lock() {
+            buf.invalidate(reason);
+        }
+    }
+
+    /// 回退删除 n 字(缓冲尾部)。超出缓冲长度则整体作废。
+    pub fn on_backspace(&self, n: usize) {
+        if let Ok(mut buf) = self.commit_buffer.lock() {
+            buf.backspace(n);
+        }
+    }
+
+    /// 当前缓冲上下文尾串(诊断/短语级预留)。
+    pub fn context_tail(&self, n: usize) -> Option<String> {
+        self.commit_buffer.lock().ok().and_then(|b| b.tail(n))
+    }
+
+    // ── 个人词频闭环 API(2026-12-05)────────────────────────────────
+
+    /// 个人词频统计(诊断 / 词表清理用):(累计词数, 最高频词及次数)。
+    pub fn user_freq_stats(&self) -> (usize, Option<(String, i64)>) {
+        self.db.user_freq_stats()
+    }
+
+    // ── R2 短语级 API(2026-12-05)──────────────────────────────────
+
+    /// 配置短语联想的三元开关:enabled / max_candidates(1-3) / max_iterations(0=不限)。
+    /// 运行时可切,atomic 无锁。关掉必须立即生效(方案第八节)。
+    pub fn set_phrase_config(&self, enabled: bool, max_candidates: u8, max_iterations: u8) {
+        self.phrase_enabled.store(if enabled { 1 } else { 0 }, Ordering::Relaxed);
+        self.phrase_max_candidates
+            .store(max_candidates.clamp(1, 3), Ordering::Relaxed);
+        self.phrase_max_iterations.store(max_iterations, Ordering::Relaxed);
+    }
+
+    pub fn phrase_enabled(&self) -> bool {
+        self.phrase_enabled.load(Ordering::Relaxed) != 0
+    }
+
+    /// 生成短语联想候选。返回纯词组文本(平台层负责加独立标记、追加到候选行末位、点选上屏)。
+    ///
+    /// 硬约束(方案第五节 + librime-predict):
+    ///   - 开关关 / 无上下文 / 达连续次数上限 → 空(宁缺勿错)
+    ///   - 命中次数 < PHRASE_MIN_COUNT 不显示
+    ///   - 同一短语 PHRASE_COOLDOWN(30s) 内不重复推
+    ///   - 条数 ≤ max_candidates(1-3),长度 2-6 字
+    pub fn phrase_suggestions(&self) -> Vec<String> {
+        if !self.phrase_enabled() {
+            return Vec::new();
+        }
+        let Some(prev) = self.commit_buffer.lock().ok().and_then(|b| b.last_char()) else {
+            return Vec::new();
+        };
+        let max_iter = self.phrase_max_iterations.load(Ordering::Relaxed);
+        let max_cand = self.phrase_max_candidates.load(Ordering::Relaxed) as usize;
+        let now = std::time::Instant::now();
+        let mut st = match self.phrase_state.lock() {
+            Ok(s) => s,
+            Err(e) => e.into_inner(),
+        };
+        if max_iter > 0 && st.consecutive >= max_iter {
+            return Vec::new();
+        }
+        let rows = self.db.phrases_after(prev, max_cand * 3);
+        let mut out = Vec::new();
+        for (phrase, count) in rows {
+            let chars: Vec<char> = phrase.chars().collect();
+            if chars.len() < PHRASE_MIN_CHARS || chars.len() > PHRASE_MAX_CHARS {
+                continue;
+            }
+            if count < PHRASE_MIN_COUNT {
+                continue;
+            }
+            // 30s 内推过的同一短语跳过
+            if st
+                .last_shown
+                .as_ref()
+                .is_some_and(|(p, t)| p == &phrase && now.duration_since(*t) < PHRASE_COOLDOWN)
+            {
+                continue;
+            }
+            out.push(phrase);
+            if out.len() >= max_cand {
+                break;
+            }
+        }
+        // 注意:last_shown 不在查询时更新 —— 否则同一笔输入的候选窗刷新会把短语
+        // 一闪而过(第一次查有,第二次查就没)。去重只在采纳时生效(见 on_phrase_accepted)。
+        out
+    }
+
+    /// 用户采纳了一条短语联想 → 连续次数 +1,并记录该短语用于 30s 去重。
+    pub fn on_phrase_accepted(&self, phrase: &str) {
+        if let Ok(mut st) = self.phrase_state.lock() {
+            st.consecutive = st.consecutive.saturating_add(1);
+            st.last_shown = Some((phrase.to_string(), std::time::Instant::now()));
+        }
+    }
+
+    /// 用户选了普通候选(非联想)→ 连续次数清零,恢复联想。
+    pub fn on_phrase_dismissed(&self) {
+        if let Ok(mut st) = self.phrase_state.lock() {
+            st.consecutive = 0;
+        }
+    }
+
+    // ── 编码层/词典层解耦 API(2026-12-05)─────────────────────────
+
+    /// 设置输入编码方案。Identity(默认)对现有行为零影响;双拼表由调用方提供。
+    pub fn set_spelling(&self, scheme: crate::spelling::SpellingScheme) {
+        if let Ok(mut s) = self.spelling.lock() {
+            *s = scheme;
+        }
+    }
+
+    /// 当前编码方案名(诊断用)。
+    pub fn spelling_name(&self) -> String {
+        self.spelling
+            .lock()
+            .map(|s| s.name().to_string())
+            .unwrap_or_else(|_| "unknown".to_string())
+    }
+
+    /// 把输入编码翻译成全拼检索码(编码层)。Identity 时原样返回。
+    fn encode_input(&self, input: &str) -> String {
+        match self.spelling.lock() {
+            Ok(s) => s.encode(input),
+            Err(_) => input.to_string(),
+        }
     }
 
     /// P2 简繁:设置输出模式。
@@ -812,8 +1046,158 @@ impl ImeEngine {
         self.db.query_wubi(&key, 50).unwrap_or_default()
     }
 
+    /// R1 词级重排:基于 commit 缓冲尾字的 bigram,给候选加权改序。
+    ///
+    /// 约束(方案第四节,写死):
+    ///   - **不引入新候选**,只在已有 `merged` 内改序;同分保持原序。
+    ///   - 关=原样返回;弱=只在权重同档(相等)时用 bigram 打破平局;
+    ///     强=允许跨档前移,但每个候选最多前移 MAX_PROMOTE 位,且常用字受保护。
+    ///   - 常用字(PROTECTED_HEAD_CHARS)永不因加权掉出首屏(前 10 位)。
+    ///   - 无上下文(缓冲空/失效/超时)时原样返回,零 DB 查询、零开销。
+    const MAX_PROMOTE: usize = 3;
+    const FIRST_SCREEN: usize = 10;
+    /// 个人词频渐进前移(2026-12-06 方案 B,用户拍板):
+    /// 每 FREQ_STEP 次上屏前移 1 位,单次最多前移 FREQ_MAX_PROMOTE 位;
+    /// 累计到 PIN_THRESHOLD 次才真正置顶(此前只在基础序里小幅前靠)。
+    /// 目的:位置只由"用过几次"决定、规则线性可预期,避免"用一次就跳第一"
+    /// 导致用户翻页找不到原来那个词。
+    const FREQ_STEP: i64 = 2;
+    const FREQ_MAX_PROMOTE: usize = 3;
+    const PIN_THRESHOLD: i64 = 5;
+    /// 打分封顶:防止超高频 bigram 把某个候选无限顶高(对齐 octagram 的 penalty 有界)。
+    const SCORE_CAP: i64 = 1000;
+
+    fn rerank_by_context(&self, cands: Vec<Candidate>) -> Vec<Candidate> {
+        let strength = RerankStrength::from_i32(self.rerank_strength.load(Ordering::Relaxed) as i32);
+        if strength == RerankStrength::Off || cands.is_empty() {
+            return cands;
+        }
+        // 无上下文直接返回:不查库,保持热路径开销为零。
+        let prev = {
+            let buf = self.commit_buffer.lock().ok();
+            buf.and_then(|b| b.last_char())
+        };
+        let Some(prev) = prev else {
+            return cands;
+        };
+        // 一次读出用户 bigram 表(个人级小表),在内存建边索引。
+        // 相比逐候选两次 SQL,热路径只付一次查询。
+        let edges: Vec<(char, char, i64)> = self.db.all_bigrams(2000);
+        if edges.is_empty() {
+            return cands;
+        }
+        let mut stats: HashMap<char, i64> = HashMap::new();
+        let mut pair: HashMap<(char, char), i64> = HashMap::new();
+        for (p, n, c) in edges {
+            if p == prev {
+                stats.entry(n).or_insert(c);
+            }
+            pair.entry((p, n)).or_insert(c);
+        }
+        if stats.is_empty() {
+            return cands;
+        }
+
+        // 记录原首屏里的受保护字:重排后必须仍在首屏内(方案硬约束)。
+        let protected_heads: Vec<char> = cands
+            .iter()
+            .take(Self::FIRST_SCREEN)
+            .filter_map(|c| c.0.chars().next())
+            .filter(|ch| PROTECTED_HEAD_CHARS.contains(ch))
+            .collect();
+
+        // octagram 式打分:base(前文尾字→候选首字) + collocation(候选首字→次字,
+        // 借鉴 collocation_penalty:有内部搭配的词更可信) + rear(句尾助词,借鉴 rear_penalty)。
+        // 三项相加但整体封顶,避免超高频 bigram 独占候选。
+        let score = |c: &Candidate| -> i64 {
+            let head = c.0.chars().next().unwrap_or('\0');
+            let base = stats.get(&head).copied().unwrap_or(0);
+            if base == 0 {
+                return 0;
+            }
+            let chars: Vec<char> = c.0.chars().collect();
+            let collocation = if chars.len() >= 2 {
+                pair.get(&(head, chars[1])).copied().unwrap_or(0).min(base)
+            } else {
+                0
+            };
+            let rear = if chars
+                .last()
+                .is_some_and(|ch| REAR_PARTICLES.contains(ch))
+            {
+                base.min(2)
+            } else {
+                0
+            };
+            (base + collocation + rear).min(Self::SCORE_CAP)
+        };
+        // (候选, 打分)。分数=0 表示无上下文支持,保持原位。
+        // 基于原序做**局部调整**,不整体重排 → 精确命中/多字优先/权重档的原语义全部保留。
+        let mut arr: Vec<(Candidate, i64)> = cands
+            .into_iter()
+            .map(|c| {
+                let s = score(&c);
+                (c, s)
+            })
+            .collect();
+
+        match strength {
+            RerankStrength::Weak => {
+                // 弱档:只在权重相等时,bigram 支持的候选越过相邻的"无支持"候选。
+                // 权重不等处一律不动 → 只在同分档内打破平局,用户感知是"更懂我"而非"乱跳"。
+                for i in 0..arr.len().saturating_sub(1) {
+                    if arr[i].0.1 == arr[i + 1].0.1 && arr[i].1 < arr[i + 1].1 {
+                        arr.swap(i, i + 1);
+                    }
+                }
+            }
+            RerankStrength::Strong => {
+                // 强档:有 bigram 支持的候选向前冒泡,最多 MAX_PROMOTE 位,
+                // 只越过 count 更低(或无支持)的候选,保持稳定、不一次顶到第一。
+                for i in 0..arr.len() {
+                    let ci = arr[i].1;
+                    if ci == 0 {
+                        continue;
+                    }
+                    let mut moved = 0;
+                    while i > moved && moved < Self::MAX_PROMOTE {
+                        let j = i - moved - 1;
+                        if arr[j].1 < ci {
+                            arr.swap(j, j + 1);
+                            moved += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            RerankStrength::Off => unreachable!(),
+        }
+
+        let mut out: Vec<Candidate> = arr.into_iter().map(|(c, _)| c).collect();
+
+        // 常用字保护:若原本在首屏的受保护字被挤出,移回首屏末位。
+        for ch in protected_heads {
+            let in_first = out
+                .iter()
+                .take(Self::FIRST_SCREEN)
+                .any(|c| c.0.chars().next() == Some(ch));
+            if !in_first {
+                if let Some(found) = out.iter().position(|c| c.0.chars().next() == Some(ch)) {
+                    let item = out.remove(found);
+                    out.insert((Self::FIRST_SCREEN - 1).min(out.len()), item);
+                }
+            }
+        }
+        out
+    }
+
     /// 拼音候选查询(对齐 Python _query_pinyin)
     pub fn query(&self, input: &str) -> Vec<Candidate> {
+        // 编码层/词典层解耦(2026-12-05):先把输入编码翻译成全拼检索码。
+        // 默认 Identity → 与改造前逐字节相同,零回归;双拼方案在此统一转型。
+        let input = self.encode_input(input);
+        let input = input.as_str();
         // 单字母(2026-09-02):直接走前缀高权单字桶,先于一切合并逻辑返回。
         // 对齐外挂内存路径 trie z→在/张/中/这/再…(前缀节点高权桶)。
         // 放在最前是因为「z」会被 query_phrase_by_key_prefix 命中 phrase 表 z 开头的词,
@@ -968,10 +1352,24 @@ impl ImeEngine {
             .filter(|(w, _)| !self.db.is_blacklisted(w))
             .map(|(w, s)| (w, s))
             .collect();
+        // 个人词频只查一次:供"是否已达置顶门槛"判定与后面按频次前移共用。
+        let uf: std::collections::HashMap<String, i64> = if user_words.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let ws: Vec<String> = user_words.iter().map(|(w, _)| w.clone()).collect();
+            self.db.user_freqs_for(&ws)
+        };
         if !user_words.is_empty() {
-            // 学成词从 seen 移除(若在),稍后按 seq 序前置,避免被 HashMap 随机序打乱。
+            // 2026-12-06 方案 B:只有达到置顶门槛(freq >= PIN_THRESHOLD)的学成词才从
+            // seen 里摘出来单独前置;没到门槛的**留在 seen 里**保留字典原权重,
+            // 之后仅按频次小幅前移。
+            // 若不这样区分:摘出来又没置顶的词会丢掉原权重 →
+            // 实测「田七」权重 4590 被改成 1,反而掉到 #5(天琪 3140 之上)。
+            // 个人词频在这里一次算好,后面置顶/前移段直接复用,避免重复查库。
             for (word, _seq) in &user_words {
-                seen.remove(word);
+                if uf.get(word).copied().unwrap_or(0) >= Self::PIN_THRESHOLD {
+                    seen.remove(word);
+                }
             }
         }
 
@@ -992,6 +1390,16 @@ impl ImeEngine {
             // into_iter 顺序每次随机;若 sort 只比多字/权重,同权重单字的相对顺序由
             // HashMap 随机顺序决定 → 每次 query 候选顺序都不同 → 翻页页码/内容漂移。
             // 加决胜键:权重相同再比字符串本身(字典序),保证同输入必得同序。
+            //
+            // 个人词频闭环(2026-12-05):在「权重」档之后插入个人词频决胜。
+            // 为什么放在权重之后而不是之前:公共词库 weight 量级混乱(1 vs 5万),
+            // 若个人词频跨档会把"选过一次的次常用词"顶到"的/是"前面,破坏基础准。
+            // 放在权重之后 → 只在同权重档内生效:phrase 表 P50=1,半数词条同权重,
+            // 这批词之间个人偏好决胜既有效又安全;且 user_word 学成词仍强制置顶,
+            // 「选过就固定在前」的语义完全不动。
+            // 一次批量查询建 map(候选 ≤50),避免逐候选 SQL;无个人数据时 map 空,零开销。
+            let cand_words: Vec<String> = merged.iter().map(|c| c.0.clone()).collect();
+            let personal_freq = self.db.user_freqs_for(&cand_words);
             merged.sort_by(|a, b| {
                 let a_multi = a.0.chars().count() > 1;
                 let b_multi = b.0.chars().count() > 1;
@@ -999,21 +1407,59 @@ impl ImeEngine {
                 let b_key = key_exact_set.contains(b.0.as_str());
                 let a_exact = exact_set.contains(a.0.as_str());
                 let b_exact = exact_set.contains(b.0.as_str());
-                // 全拼精确 > 简拼/其它精确 > 多字整词 > 权重 > 字典序
+                let a_pf = personal_freq.get(&a.0).copied().unwrap_or(0);
+                let b_pf = personal_freq.get(&b.0).copied().unwrap_or(0);
+                // 全拼精确 > 简拼/其它精确 > 多字整词 > 权重 > 个人词频 > 字典序
                 b_key
                     .cmp(&a_key)
                     .then(b_exact.cmp(&a_exact))
                     .then(b_multi.cmp(&a_multi))
                     .then(b.1.cmp(&a.1))
+                    .then(b_pf.cmp(&a_pf))
                     .then(a.0.cmp(&b.0))
             });
-            // 学成词按 seq 升序前置到候选最前(位置锁定:固定权重 + 学习次序)。
-            // user_words_for 已按 seq ASC 返回,直接前插即得稳定次序。
-            let pinned: Vec<Candidate> = user_words
+            // R1 词级重排(context bigram):在基础序之上做局部微调,不引入新候选。
+            // 放在学成词前置**之前** —— 用户明确点过的词(位置锁定)优先级高于 bigram。
+            let mut merged = self.rerank_by_context(merged);
+            // ── 学成词:按个人词频**渐进前移**(2026-12-06 方案 B,用户拍板) ──────
+            // 原实现是"学过一次即 LEARN_PIN_WEIGHT 前置到最前",有两个问题:
+            //   ① 选一次就跳到第一,用户会疑惑"原来第 4 位的词怎么翻页也找不到了";
+            //   ② 置顶在 sort **之后**前插,把上面对 user_freq 的决胜整体覆盖掉
+            //      (该缺陷已单独修复;本段一并重构掉)。
+            // 现规则(线性、可预期,与 R1 无关——R1 默认已改 Off):
+            //   - freq < PIN_THRESHOLD:不置顶,只在基础序里按 freq 前移
+            //     step = freq / FREQ_STEP,上限 FREQ_MAX_PROMOTE 位;
+            //   - freq >= PIN_THRESHOLD:才真正置顶,置顶档内按 freq 降序、同频次按 seq。
+            let mut pin_list: Vec<(String, i64, i64)> = Vec::new(); // (word, freq, seq)
+            for (word, seq) in user_words {
+                let f = uf.get(&word).copied().unwrap_or(0);
+                if f >= Self::PIN_THRESHOLD {
+                    pin_list.push((word, f, seq));
+                    continue;
+                }
+                let step = ((f / Self::FREQ_STEP).max(0) as usize).min(Self::FREQ_MAX_PROMOTE);
+                if step > 0 {
+                    // 已在候选里:往前挪 step 位(只前不后,不越过更靠前的词)
+                    if let Some(idx) = merged.iter().position(|c| c.0 == word) {
+                        let target = idx.saturating_sub(step);
+                        if target < idx {
+                            let item = merged.remove(idx);
+                            merged.insert(target, item);
+                        }
+                    }
+                } else if merged.iter().all(|c| c.0 != word) {
+                    // 只存在于 user_word、主库没有(用户教的新词):放到首屏末位,
+                    // 保证翻得到,但不抢占首位。
+                    let at = Self::FIRST_SCREEN.min(merged.len());
+                    merged.insert(at, (word, 1));
+                }
+            }
+            // 置顶档:频次降序,同频次按 seq 升序(稳定、可预期)
+            pin_list.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+            let mut out: Vec<Candidate> = pin_list
                 .into_iter()
-                .map(|(word, _seq)| (word, crate::db::LEARN_PIN_WEIGHT))
+                .map(|(w, _, _)| (w, crate::db::LEARN_PIN_WEIGHT))
                 .collect();
-            let mut out = pinned;
             let (fz, rest): (Vec<Candidate>, Vec<Candidate>) = merged
                 .into_iter()
                 .partition(|c| fuzzy_words.contains(&c.0));
@@ -1370,6 +1816,29 @@ impl ImeEngine {
             return;
         }
         let _ = self.db.add_user_word(input, selected, 1);
+
+        // 个人词频闭环:按「词本身」累加选择次数(跨全拼/简拼/混拼形态)。
+        // 与上面的 add_user_word 语义互补:user_word 管「置顶+位置锁定」,
+        // user_freq 管「同权重档内的个人偏好决胜」,支撑长期不用的词自然沉底。
+        let _ = self.db.record_user_freq(selected);
+
+        // R1:记录用户「在前文 X 之后选了词 Y」的 bigram 统计。
+        // 前字取自 commit 缓冲(上一条已上屏文本的最后一字),选中词取其首字。
+        // 两者都必须是有效语境字符;缓冲失效/空时跳过,不产生统计。
+        let prev = self.commit_buffer.lock().ok().and_then(|b| b.last_char());
+        let next = selected.chars().find(|c| !c.is_whitespace() && !c.is_control());
+        if let (Some(prev), Some(next)) = (prev, next) {
+            let _ = self.db.record_bigram(prev, next);
+            // R2:选中的若是 2-6 字纯中文短语,记入短语表(供下文联想)。
+            // 单字不记(那是 R1 bigram 的职责),超长整句不记(方案明确不做句级)。
+            let chs: Vec<char> = selected.chars().collect();
+            if chs.len() >= PHRASE_MIN_CHARS
+                && chs.len() <= PHRASE_MAX_CHARS
+                && chs.iter().all(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'))
+            {
+                let _ = self.db.record_phrase(prev, selected);
+            }
+        }
     }
 
     // ── 学习词库管理(Step 2 词库管理窗口,2026-09-04)────────────────────────
@@ -1625,6 +2094,583 @@ mod mixed_tail_tests {
         assert_eq!(e.query("shuxue").first().map(|c| c.0.as_str()), Some("数学"));
         // 前缀输入仍应出整词(key 前缀通道不受新逻辑影响)
         assert_eq!(e.query("shuxu").first().map(|c| c.0.as_str()), Some("数学"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rerank_tests {
+    //! R1 词级重排端到端测试(2026-12-05):bigram 生效、强度开关、常用字保护、无上下文零开销。
+    use super::*;
+
+    fn temp_engine() -> (ImeEngine, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "prisir_rerank_{}_{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("ciku.db");
+        {
+            let c = rusqlite::Connection::open(&main).unwrap();
+            c.execute_batch(
+                "CREATE TABLE phrase(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE pinyin(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE wubi86(key TEXT,value TEXT,weight INTEGER);",
+            )
+            .unwrap();
+        }
+        let e = ImeEngine::new(main.to_str().unwrap()).unwrap();
+        (e, dir)
+    }
+
+    #[test]
+    fn off_strength_is_noop() {
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Off);
+        let c = vec![("甲".into(), 100i64), ("乙".into(), 100), ("丙".into(), 100)];
+        assert_eq!(e.rerank_by_context(c.clone()), c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_context_is_noop() {
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Strong);
+        // 没有 commit 过任何文本 → 缓冲空 → 原样返回(不查库)。
+        let c = vec![("甲".into(), 100i64), ("乙".into(), 100), ("丙".into(), 100)];
+        assert_eq!(e.rerank_by_context(c.clone()), c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weak_breaks_tie_only() {
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Weak);
+        e.on_commit("我"); // 前文尾字 = 我
+        // 记录:我在 -> "你" 之后选了 "好"(count=3)
+        for _ in 0..3 {
+            e.db.record_bigram('我', '好').unwrap();
+        }
+        // 同权重:"甲/好/丙" → 弱档把"好"提到同档最前
+        let c = vec![("甲".into(), 100i64), ("好".into(), 100), ("丙".into(), 100)];
+        let out = e.rerank_by_context(c);
+        assert_eq!(out[0].0, "好", "同分档内 bigram 应打破平局");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weak_does_not_cross_weight_tier() {
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Weak);
+        e.on_commit("我");
+        for _ in 0..5 {
+            e.db.record_bigram('我', '好').unwrap();
+        }
+        // "好"权重低(50),甲权重高(100)→ 弱档不得跨档
+        let c = vec![("甲".into(), 100i64), ("好".into(), 50), ("丙".into(), 50)];
+        let out = e.rerank_by_context(c);
+        assert_eq!(out[0].0, "甲", "弱档不得让低权词跨过高权词");
+        assert_eq!(out[1].0, "好", "同分(50)档内仍应生效");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strong_promotes_with_limit() {
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Strong);
+        e.on_commit("我");
+        for _ in 0..5 {
+            e.db.record_bigram('我', '丁').unwrap();
+        }
+        let c: Vec<Candidate> = ("甲乙丙丁戊己庚")
+            .chars()
+            .map(|x| (x.to_string(), 100i64))
+            .collect();
+        let out = e.rerank_by_context(c);
+        let pos = out.iter().position(|x| x.0 == "丁").unwrap();
+        // 原 pos3,最多前移 MAX_PROMOTE(3) 位 → 落在 [0,3];且确实前移了(<3)。
+        assert!(pos < 3, "强档应把 bigram 词向前移");
+        assert!(3 - pos <= ImeEngine::MAX_PROMOTE, "前移幅度不得超过 MAX_PROMOTE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protected_common_char_stays_on_first_screen() {
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Strong);
+        e.on_commit("我");
+        // 给一个靠后位置的候选超强 bigram,试图把首屏的"是"挤出去。
+        for _ in 0..50 {
+            e.db.record_bigram('我', '的').unwrap();
+        }
+        // 首屏含受保护字"是"(pos1),bigram 支持"的"(pos 末)。
+        let mut c: Vec<Candidate> = vec![("甲".into(), 100), ("是".into(), 100)];
+        c.extend(("丙丁戊己庚辛壬癸").chars().map(|x| (x.to_string(), 100i64)));
+        c.push(("的".into(), 100));
+        let out = e.rerank_by_context(c);
+        assert!(
+            out.iter().take(10).any(|x| x.0 == "是"),
+            "常用字『是』不得因 bigram 加权掉出首屏"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidate_drops_context() {
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Weak);
+        e.on_commit("我");
+        e.db.record_bigram('我', '好').unwrap();
+        e.invalidate_context(crate::context_buffer::InvalidateReason::CursorMoved);
+        let c = vec![("甲".into(), 100i64), ("好".into(), 100), ("丙".into(), 100)];
+        assert_eq!(e.rerank_by_context(c.clone()), c, "失效后不得再用旧上下文重排");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod rerank_octagram_tests {
+    //! R1 增强(2026-12-05):collocation(候选内部搭配)与 rear(句尾助词)信号。
+    use super::*;
+
+    fn temp_engine() -> (ImeEngine, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "prisir_octagram_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("ciku.db");
+        {
+            let c = rusqlite::Connection::open(&main).unwrap();
+            c.execute_batch(
+                "CREATE TABLE phrase(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE pinyin(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE wubi86(key TEXT,value TEXT,weight INTEGER);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(main.to_str().unwrap()).unwrap();
+        (e, dir)
+    }
+
+    #[test]
+    fn collocation_boosts_internal_pair() {
+        // 前文尾字='我'。两个候选首字都是'好',base 相同;
+        // "好啊" 内部 pair(好→啊) 有统计,应比 "好丙" 得分高 → 排更前。
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Strong);
+        e.on_commit("我");
+        for _ in 0..3 { e.db.record_bigram('我', '好').unwrap(); }
+        for _ in 0..2 { e.db.record_bigram('好', '啊').unwrap(); }
+        let c = vec![("好丙".into(), 100i64), ("好啊".into(), 100)];
+        let out = e.rerank_by_context(c);
+        assert_eq!(out[0].0, "好啊", "内部搭配(好→啊)应让候选得分更高并前移");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rear_particle_boosts_sentence_end() {
+        // 同 base、同内部搭配分;末字是句尾助词"了"的候选应略胜。
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Strong);
+        e.on_commit("我");
+        for _ in 0..3 { e.db.record_bigram('我', '好').unwrap(); }
+        let c = vec![("好甲".into(), 100i64), ("好了".into(), 100)];
+        let out = e.rerank_by_context(c);
+        assert_eq!(out[0].0, "好了", "句尾助词应获得 rear 加成");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_support_candidate_never_moves() {
+        // 无 bigram 支持的候选即便带句尾助词也不动(不凭空加分)。
+        let (e, dir) = temp_engine();
+        e.set_rerank_strength(RerankStrength::Strong);
+        e.on_commit("我");
+        e.db.record_bigram('我', '好').unwrap();
+        let c = vec![("甲了".into(), 100i64), ("好".into(), 100)];
+        let out = e.rerank_by_context(c);
+        assert_eq!(out[0].0, "好", "有支持的候选应前移,无支持的'甲了'不得凭 rear 加分");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_cap_prevents_monopoly() {
+        // 验证打分封顶常量存在且合理(防止超高频独占)。
+        assert_eq!(ImeEngine::SCORE_CAP, 1000);
+    }
+}
+
+#[cfg(test)]
+mod phrase_tests {
+    //! R2 短语联想(2026-12-05):三元约束、30s 去重、命中阈值、长度过滤。
+    use super::*;
+
+    fn temp_engine() -> (ImeEngine, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "prisir_phrase_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("ciku.db");
+        {
+            let c = rusqlite::Connection::open(&main).unwrap();
+            c.execute_batch(
+                "CREATE TABLE phrase(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE pinyin(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE wubi86(key TEXT,value TEXT,weight INTEGER);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(main.to_str().unwrap()).unwrap();
+        (e, dir)
+    }
+
+    #[test]
+    fn disabled_returns_empty() {
+        let (e, dir) = temp_engine();
+        e.on_commit("我");
+        for _ in 0..5 { e.db.record_phrase('我', "你好").unwrap(); }
+        e.set_phrase_config(false, 3, 2);
+        assert!(e.phrase_suggestions().is_empty(), "关掉必须立即生效");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_context_returns_empty() {
+        let (e, dir) = temp_engine();
+        e.db.record_phrase('我', "你好").unwrap();
+        assert!(e.phrase_suggestions().is_empty(), "无 commit 上下文不得联想");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn min_count_filters_low_hit() {
+        let (e, dir) = temp_engine();
+        e.on_commit("我");
+        e.db.record_phrase('我', "你好").unwrap(); // count=1 < 2
+        assert!(e.phrase_suggestions().is_empty(), "命中次数 < 2 不显示(宁缺勿错)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggests_within_limits_and_order() {
+        let (e, dir) = temp_engine();
+        e.on_commit("我");
+        for _ in 0..5 { e.db.record_phrase('我', "你好").unwrap(); }
+        for _ in 0..3 { e.db.record_phrase('我', "今天天气").unwrap(); }
+        for _ in 0..2 { e.db.record_phrase('我', "谢谢大家").unwrap(); }
+        e.set_phrase_config(true, 2, 2);
+        let got = e.phrase_suggestions();
+        assert_eq!(got.len(), 2, "最多 max_candidates 条");
+        assert_eq!(got[0], "你好", "按命中次数降序");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn length_filter_excludes_single_and_long() {
+        let (e, dir) = temp_engine();
+        e.on_commit("我");
+        for _ in 0..5 { e.db.record_phrase('我', "你").unwrap(); }
+        for _ in 0..5 { e.db.record_phrase('我', "这是一个很长的整句不要联想").unwrap(); }
+        for _ in 0..5 { e.db.record_phrase('我', "你好").unwrap(); }
+        let got = e.phrase_suggestions();
+        assert_eq!(got, vec!["你好".to_string()], "单字与超长整句均过滤");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cooldown_suppresses_repeat() {
+        let (e, dir) = temp_engine();
+        e.on_commit("我");
+        for _ in 0..5 { e.db.record_phrase('我', "你好").unwrap(); }
+        // 查询本身不消耗去重额度(同一笔输入候选窗刷新要稳定)
+        let first = e.phrase_suggestions();
+        assert_eq!(first, vec!["你好".to_string()]);
+        assert_eq!(e.phrase_suggestions(), first, "重复查询必须稳定,短语不得一闪而过");
+        // 采纳后 30s 内不再推
+        e.on_phrase_accepted("你好");
+        assert!(e.phrase_suggestions().is_empty(), "采纳后 30s 内同一短语不得重复推");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_iterations_stops_then_dismiss_resumes() {
+        let (e, dir) = temp_engine();
+        e.set_phrase_config(true, 3, 2);
+        // 两次采纳后停止
+        e.on_phrase_accepted("你好");
+        e.on_phrase_accepted("你好");
+        e.on_commit("我");
+        for _ in 0..5 { e.db.record_phrase('我', "你好").unwrap(); }
+        assert!(e.phrase_suggestions().is_empty(), "达连续次数上限后暂停");
+        e.on_phrase_dismissed();
+        // dismiss 只清连续计数;last_shown 去重不受影响 —— 用一个未被采纳过的前文短语验证恢复。
+        for _ in 0..5 { e.db.record_phrase('我', "谢谢").unwrap(); }
+        assert_eq!(e.phrase_suggestions(), vec!["谢谢".to_string()], "选普通候选后恢复联想");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learn_records_phrase() {
+        let (e, dir) = temp_engine();
+        e.on_commit("我");
+        e.learn("nihao", "你好");
+        assert_eq!(e.db.phrases_after('我', 5), vec![("你好".to_string(), 1)]);
+        // 单字不进短语表
+        e.learn("ni", "你");
+        assert_eq!(e.db.phrases_after('我', 5).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod user_freq_tests {
+    //! 个人词频闭环(2026-12-05):同权重决胜、跨权重不越档、按词累计、学成词置顶不受影响。
+    use super::*;
+
+    fn temp_engine() -> (ImeEngine, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "prisir_ufreq_{}_{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("ciku.db");
+        {
+            let c = rusqlite::Connection::open(&main).unwrap();
+            c.execute_batch(
+                "CREATE TABLE phrase(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE pinyin(jp TEXT,key TEXT,value TEXT,weight INTEGER);
+                 CREATE TABLE wubi86(key TEXT,value TEXT,weight INTEGER);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(main.to_str().unwrap()).unwrap();
+        (e, dir)
+    }
+
+    #[test]
+    fn record_accumulates_by_word() {        let (e, dir) = temp_engine();
+        // 按「词」累计:同一词多次上屏 count 累加;不同词互不影响。
+        e.db.record_user_freq("你好").unwrap();
+        e.db.record_user_freq("你好").unwrap();
+        e.db.record_user_freq("谢谢").unwrap();
+        let m = e.db.user_freqs_for(&["你好".into(), "谢谢".into(), "没选过".into()].to_vec());
+        assert_eq!(m.get("你好"), Some(&2), "同一词应累加到 2");
+        assert_eq!(m.get("谢谢"), Some(&1));
+        assert_eq!(m.get("没选过"), None, "未选过的词不应出现在 map 里");
+        let (total, top) = e.user_freq_stats();
+        assert_eq!(total, 2);
+        assert_eq!(top, Some(("你好".into(), 2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breaks_tie_within_same_weight() {
+        // 核心场景:phrase 表半数词条 weight=1,同权重候选靠个人词频决胜。
+        let (e, dir) = temp_engine();
+        drop(e); // 释放主库连接后再写入(主库设计为只读)
+        {
+            let uc = rusqlite::Connection::open(dir.join("ciku.db")).unwrap();
+            uc.execute_batch(
+                "INSERT INTO phrase(jp,key,value,weight) VALUES
+                 ('xy','xy','甲',1),('xy','xy','乙',1),('xy','xy','丙',1);",
+            ).unwrap();
+        }
+        // 重建 engine 以把新写入的词加载进 mem 索引
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        // 直接记个人词频(不走 learn,避免学成词置顶干扰,纯测词频决胜)
+        for _ in 0..3 { e.db.record_user_freq("乙").unwrap(); }
+        let out = e.query("xy");
+        assert_eq!(out[0].0, "乙", "同权重档内个人词频最高的词应排第一");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn does_not_cross_weight_tier() {
+        // 安全约束:个人词频不得让同权重低档词越过高权重词。
+        let (e, dir) = temp_engine();
+        drop(e);
+        {
+            let uc = rusqlite::Connection::open(dir.join("ciku.db")).unwrap();
+            uc.execute_batch(
+                "INSERT INTO phrase(jp,key,value,weight) VALUES
+                 ('xy','xy','甲',100),('xy','xy','乙',1);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        // 直接记个人词频(绕开学成词置顶),纯测词频不跨权重档
+        for _ in 0..10 { e.db.record_user_freq("乙").unwrap(); }
+        let out = e.query("xy");
+        assert_eq!(out[0].0, "甲", "个人词频不得跨权重档:乙再高频也不能压过权重100的甲");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-06 回归测试(VM 真机发现的 bug):
+    /// 学成词全部是 LEARN_PIN_WEIGHT 同权重档,而置顶是在 sort 之后按 seq 前插的,
+    /// 把 user_freq 决胜整体覆盖了 → 个人词频对「用户选过的词」完全无效。
+    /// 上面两个测试都用 record_user_freq 绕开了学成词置顶,所以都没抓到它。
+    #[test]
+    fn user_freq_breaks_tie_among_learned_words() {
+        let (e, dir) = temp_engine();
+        drop(e);
+        {
+            let uc = rusqlite::Connection::open(dir.join("ciku.db")).unwrap();
+            uc.execute_batch(
+                "INSERT INTO phrase(jp,key,value,weight) VALUES
+                 ('tianqi','tianqi','天气',492855),('tianqi','tianqi','田七',4590);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        // 先学「天气」再学「田七」→ 两条都是学成词,seq 天气 < 田七
+        e.learn("tianqi", "天气");
+        e.learn("tianqi", "田七");
+        let out = e.query("tianqi");
+        assert_eq!(out[0].0, "天气", "同为学成词时先按学习次序(此时频次还都是1)");
+
+        // 把「田七」的个人词频拉到 5 → 置顶档内应按频次反超
+        for _ in 0..4 { e.db.record_user_freq("田七").unwrap(); }
+        let out = e.query("tianqi");
+        assert_eq!(
+            out[0].0, "田七",
+            "学成词同权重档内个人词频必须生效(修复前恒为天气,因为按 seq 置顶)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_input_form_accumulates_to_same_word() {
+        // 按词而非按编码:全拼与简拼打出同一个词,词频累加到同一行。
+        let (e, dir) = temp_engine();
+        e.learn("nihao", "你好");
+        e.learn("nh", "你好");
+        let m = e.db.user_freqs_for(&["你好".into()].to_vec());
+        assert_eq!(m.get("你好"), Some(&2), "跨输入形态应累加到同一词");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learned_word_pinning_unchanged() {
+        // 2026-12-06 方案 B 改写了语义:学成词**不再**"选一次即置顶"。
+        // 新规则:未达 PIN_THRESHOLD(5) 次时,只按频次小幅前移;主库里没有的
+        // 用户新词放到首屏末位(保证翻得到,不抢首位);达门槛后才置顶。
+        let (e, dir) = temp_engine();
+        drop(e);
+        {
+            let uc = rusqlite::Connection::open(dir.join("ciku.db")).unwrap();
+            uc.execute_batch(
+                "INSERT INTO phrase(jp,key,value,weight) VALUES
+                 ('xy','xy','甲',500);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        // 「乙」只存在于 user_word(主库没有),学 1 次:应排在「甲」之后而非压过它
+        e.learn("xy", "乙");
+        let out = e.query("xy");
+        let rank = |w: &str| out.iter().position(|c| c.0 == w).map(|i| i + 1).unwrap_or(0);
+        assert_eq!(rank("甲"), 1, "字典词仍在前");
+        assert_eq!(rank("乙"), 2, "学 1 次的新词跟在字典词后,翻得到但不抢首位");
+        // 累积到门槛后置顶
+        for _ in 0..4 {
+            e.db.record_user_freq("乙").unwrap();
+        }
+        let out2 = e.query("xy");
+        assert_eq!(out2[0].0, "乙", "用满 5 次后才置顶");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-06 回归测试:老库(beta.54 及更早)**没有 user_freq 表**,只有 user_word。
+    /// 方案 B 上线后置顶改看 user_freq,若不迁移,升级会让所有已学词 freq=0 →
+    /// 全部掉出置顶,用户观感是"学过的词全忘了"。本机真实库有 1188 条 user_word。
+    #[test]
+    fn migrates_legacy_learned_words_to_pinned() {
+        let (e, dir) = temp_engine();
+        drop(e);
+        {
+            let c = rusqlite::Connection::open(dir.join("ciku.db")).unwrap();
+            c.execute_batch(
+                "INSERT INTO phrase(jp,key,value,weight) VALUES
+                 ('tianqi','tianqi','天气',492855),
+                 ('tianqi','tianqi','田七',4590);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        // 造出"老库"状态:有 user_word 记录,但没有 user_freq 行、也没有迁移标记
+        e.db.add_user_word("tianqi", "田七", 1).unwrap();
+        drop(e);
+        {
+            let uc = rusqlite::Connection::open(dir.join("ciku.user.db")).unwrap();
+            uc.execute("DELETE FROM user_freq", []).unwrap();
+            uc.execute("DELETE FROM meta WHERE key='legacy_pin_to_freq_v1'", [])
+                .unwrap();
+        }
+        // 重新打开 → 迁移应把老学成词补成置顶门槛频次
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        let freq: i64 = rusqlite::Connection::open(dir.join("ciku.user.db"))
+            .unwrap()
+            .query_row("SELECT count FROM user_freq WHERE value='田七'", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        assert_eq!(freq, 5, "老学成词应被补到 PIN_THRESHOLD=5");
+        let out = e.query("tianqi");
+        assert_eq!(out[0].0, "田七", "迁移后老学成词必须仍置顶,不能掉回字典位置");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-06 方案 B 核心契约:每 FREQ_STEP(2) 次上屏前移 1 位,
+    /// 单次最多前移 FREQ_MAX_PROMOTE(3) 位,累计 PIN_THRESHOLD(5) 次置顶。
+    /// 这样位置只由"用过几次"决定,线性可预期,不会用一次就跳第一。
+    #[test]
+    fn freq_ramp_moves_forward_gradually() {
+        let (e, dir) = temp_engine();
+        drop(e);
+        {
+            let uc = rusqlite::Connection::open(dir.join("ciku.db")).unwrap();
+            uc.execute_batch(
+                "INSERT INTO phrase(jp,key,value,weight) VALUES
+                 ('tianqi','tianqi','天气',492855),
+                 ('tianqi','tianqi','天启',11195),
+                 ('tianqi','tianqi','天齐',9595),
+                 ('tianqi','tianqi','田七',4590),
+                 ('tianqi','tianqi','天琪',3140);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        let rank = |e: &ImeEngine| -> usize {
+            e.query("tianqi")
+                .iter()
+                .position(|c| c.0 == "田七")
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        };
+        assert_eq!(rank(&e), 4, "没学过:停在字典位置 #4");
+
+        e.learn("tianqi", "田七"); // freq = 1
+        let dbg: Vec<(String, i64)> = e.query("tianqi").into_iter().collect();
+        assert_eq!(rank(&e), 4, "用 1 次:不前移; 实际 (词,权重) = {:?}", dbg);
+
+        e.db.record_user_freq("田七").unwrap(); // freq = 2
+        assert_eq!(rank(&e), 3, "用 2 次:前移 1 位");
+
+        e.db.record_user_freq("田七").unwrap(); // freq = 3
+        assert_eq!(rank(&e), 3, "用 3 次:仍只前移 1 位(每 2 次才进 1 位)");
+
+        e.db.record_user_freq("田七").unwrap(); // freq = 4
+        assert_eq!(rank(&e), 2, "用 4 次:前移 2 位");
+
+        e.db.record_user_freq("田七").unwrap(); // freq = 5
+        assert_eq!(rank(&e), 1, "用 5 次:达到置顶门槛");
+
+        // 频次不涨时位置必须稳定(不能自己往回掉)
+        assert_eq!(rank(&e), 1, "重复查询结果稳定");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

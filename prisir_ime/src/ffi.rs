@@ -272,6 +272,135 @@ pub extern "C" fn prisir_ime_learn(handle: *mut c_void, input: *const c_char, se
     }
 }
 
+// ── R1 词级重排 C ABI(2026-12-05)────────────────────────────────────
+
+/// 设置候选重排强度: 0=关 1=弱(同分破平局) 2=强(可跨档前移,常用字保护)。
+#[no_mangle]
+pub extern "C" fn prisir_ime_set_rerank_strength(handle: *mut c_void, strength: i32) {
+    if let Some(engine) = get(handle) {
+        engine.set_rerank_strength(crate::engine::RerankStrength::from_i32(strength));
+    }
+}
+
+/// 当前重排强度(0/1/2)。
+#[no_mangle]
+pub extern "C" fn prisir_ime_rerank_strength(handle: *mut c_void) -> i32 {
+    get(handle)
+        .map(|e| e.rerank_strength().as_i32())
+        .unwrap_or(0)
+}
+
+/// 提交上屏文本 → 写入自缓冲(平台层每次中文候选上屏后调用)。
+#[no_mangle]
+pub extern "C" fn prisir_ime_commit_text(handle: *mut c_void, text: *const c_char) {
+    let (Some(t), Some(engine)) = (cstr(text), get(handle)) else {
+        return;
+    };
+    engine.on_commit(t);
+}
+
+/// 上下文失效: reason 0=光标移动 1=删除 2=失焦 3=切应用 4=空闲。
+#[no_mangle]
+pub extern "C" fn prisir_ime_invalidate_context(handle: *mut c_void, reason: i32) {
+    use crate::context_buffer::InvalidateReason;
+    let r = match reason {
+        1 => InvalidateReason::Deleted,
+        2 => InvalidateReason::FocusLost,
+        3 => InvalidateReason::AppSwitched,
+        4 => InvalidateReason::Idle,
+        _ => InvalidateReason::CursorMoved,
+    };
+    if let Some(engine) = get(handle) {
+        engine.invalidate_context(r);
+    }
+}
+
+/// 回退删除 n 字(缓冲尾部);超出缓冲长度则整体作废。
+#[no_mangle]
+pub extern "C" fn prisir_ime_context_backspace(handle: *mut c_void, n: i32) {
+    if n <= 0 {
+        return;
+    }
+    if let Some(engine) = get(handle) {
+        engine.on_backspace(n as usize);
+    }
+}
+
+/// 当前上下文尾串(诊断/短语级预留),返回 C 字符串需 free_string 释放。
+#[no_mangle]
+pub extern "C" fn prisir_ime_context_tail(handle: *mut c_void, n: i32) -> *mut c_char {
+    let tail = get(handle)
+        .and_then(|e| e.context_tail(n.max(0) as usize))
+        .unwrap_or_default();
+    to_c_string(tail)
+}
+
+// ── R2 短语联想 C ABI(2026-12-05)────────────────────────────────────
+
+/// 短语联想候选 → JSON 数组 ["你好","今天天气",...](调用方须 free_string 释放)。
+/// 平台层负责加独立标记、追加到候选行末位、点选上屏;不自动上屏。
+#[no_mangle]
+pub extern "C" fn prisir_ime_phrase_suggestions(handle: *mut c_void) -> *mut c_char {
+    let arr: Vec<serde_json::Value> = get(handle)
+        .map(|e| e.phrase_suggestions().into_iter().map(serde_json::Value::String).collect())
+        .unwrap_or_default();
+    to_c_string(serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string()))
+}
+
+/// 配置短语联想: enabled(0/1) max_candidates(1-3) max_iterations(0=不限)。
+#[no_mangle]
+pub extern "C" fn prisir_ime_set_phrase_config(
+    handle: *mut c_void,
+    enabled: i32,
+    max_candidates: i32,
+    max_iterations: i32,
+) {
+    if let Some(engine) = get(handle) {
+        engine.set_phrase_config(
+            enabled != 0,
+            max_candidates.max(0) as u8,
+            max_iterations.max(0) as u8,
+        );
+    }
+}
+
+/// 用户采纳了一条短语联想 → 连续次数 +1(影响 max_iterations)。
+#[no_mangle]
+pub extern "C" fn prisir_ime_phrase_accepted(handle: *mut c_void, phrase: *const c_char) {
+    let (Some(p), Some(engine)) = (cstr(phrase), get(handle)) else {
+        return;
+    };
+    engine.on_phrase_accepted(p);
+}
+
+/// 用户选了普通候选 → 连续次数清零,恢复联想。
+#[no_mangle]
+pub extern "C" fn prisir_ime_phrase_dismissed(handle: *mut c_void) {
+    if let Some(engine) = get(handle) {
+        engine.on_phrase_dismissed();
+    }
+}
+
+/// 个人词频统计(诊断/词表清理用):返回 JSON {"total":N,"top_word":"...","top_count":M}。
+/// 供开放 API 让 agent 判断哪些词长期不用。返回串需 prisir_ime_free_string 释放。
+#[no_mangle]
+pub extern "C" fn prisir_ime_user_freq_stats(handle: *mut c_void) -> *mut c_char {
+    let Some(engine) = get(handle) else {
+        return to_c_string("{\"total\":0}".to_string());
+    };
+    let (total, top) = engine.user_freq_stats();
+    let json = match top {
+        Some((word, count)) => format!(
+            "{{\"total\":{},\"top_word\":\"{}\",\"top_count\":{}}}",
+            total,
+            word.replace('\\', "\\\\").replace('"', "\\\""),
+            count
+        ),
+        None => format!("{{\"total\":{}}}", total),
+    };
+    to_c_string(json)
+}
+
 /// 释放 query/smart_sentence 返回的字符串
 #[no_mangle]
 pub extern "C" fn prisir_ime_free_string(s: *mut c_char) {

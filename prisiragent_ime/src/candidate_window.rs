@@ -29,6 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone)]
 pub(crate) struct CandItem {
     pub word: String,
+    /// R2 短语联想标记(2026-12-05):true 时候选文字前加独立标记"▸",与普通候选区分。
+    #[allow(dead_code)]
+    pub is_phrase: bool,
 }
 
 /// 候选窗共享状态 — TsfInputProcessor 持一份,WndProc 经 GWLP_USERDATA 读。
@@ -44,7 +47,10 @@ pub(crate) struct CandidateWinState {
     pub scroll_offset: usize,
     pub selected: usize,
     pub visible: bool,
+    /// 光标矩形 left / caret 行上缘 / 下缘(屏幕坐标)。
+    /// y=下缘是默认定位锚点;caret_top 供屏幕底部空间不足时把候选窗翻到光标上方。
     pub x: i32,
+    pub caret_top: i32,
     pub y: i32,
     /// 尾页竖排滚动模式已移除(2026-09-03 全横排化):候选窗只做横排单行整页换。
     /// 当前显示的页码(与 candidates 这份快照对应)。
@@ -64,6 +70,7 @@ impl CandidateWinState {
             selected: 0,
             visible: false,
             x: 0,
+            caret_top: 0,
             y: 0,
             page: 0,
         }
@@ -212,6 +219,7 @@ pub(crate) fn update(
     scroll_offset: usize,
     selected: usize,
     x: i32,
+    caret_top: i32,
     y: i32,
     page: usize,
 ) {
@@ -231,6 +239,7 @@ pub(crate) fn update(
         s.scroll_offset = scroll_offset;
         s.selected = selected;
         s.x = x;
+        s.caret_top = caret_top;
         s.y = y;
         s.page = page;
         #[cfg(feature = "dllentry_log")]
@@ -300,16 +309,82 @@ const COL_SEL_BG: u32 = 0x00A9750A;  // 选中底:苹果蓝 #0A84FF(BGR)
 const COL_SEP: u32 = 0x00ECE9E4;     // 分隔线浅灰
 const COL_HW: u32 = 0x009C968E;      // 手写入口灰
 
+/// 候选窗放置策略(纯函数，可单测；2026-12-05 候选窗越界修复)。
+///
+/// 输入工作区矩形与光标矩形(均屏幕坐标)，窗口尺寸与间隙，返回窗口左上角。
+/// 策略：
+///   1. 默认贴光标下缘 + GAP；下方放得下就用下方(用户预期位置)。
+///   2. 下方放不下(光标在屏幕底部)→ 翻到光标上缘之上——这正是"光标精确检测自动调整位置"。
+///   3. 上方也放不下(极小工作区)→ 整窗夹进工作区，保证至少完整可见。
+///   4. 水平方向始终夹进工作区，避免右侧越过显示器边缘。
+fn place_window(
+    work: (i32, i32, i32, i32),   // (left, top, right, bottom) 显示器工作区(不含任务栏)
+    caret: (i32, i32, i32),       // (left, top, bottom) 光标行矩形
+    w: i32,
+    h: i32,
+    gap: i32,
+) -> (i32, i32) {
+    let (wl, wt, wr, wb) = work;
+    let (cl, ct, cb) = caret;
+
+    // 水平:贴光标左边，右越界则回收，左越界则推回(窗口比工作区还宽时压到 wl)。
+    let mut x = cl;
+    if x + w > wr { x = wr - w; }
+    if x < wl { x = wl; }
+
+    // 垂直:优先下方。
+    let below = cb + gap;
+    let y = if below + h <= wb {
+        below
+    } else {
+        // 下方放不下 → 翻到光标上方:窗口下缘贴 caret 上缘 - gap。
+        let above = ct - gap - h;
+        if above >= wt {
+            above
+        } else {
+            // 上下都放不下(窗口比可用高度还大)→ 贴工作区底部往上，保证完整可见。
+            (wb - h).max(wt)
+        }
+    };
+    (x, y)
+}
+
+/// 取光标所在显示器的工作区(排除任务栏)。多显示器时用 MonitorFromPoint 选最近显示器。
+/// 失败时退到主屏尺寸，保证不会因取工作区失败而跳过边界避让。
+fn work_area_for(point: (i32, i32)) -> (i32, i32, i32, i32) {
+    unsafe {
+        let p = POINT { x: point.0, y: point.1 };
+        let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_invalid() {
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let r = info.rcWork;
+                return (r.left, r.top, r.right, r.bottom);
+            }
+        }
+        // 兜底:主屏整屏(无任务栏信息)。GetSystemMetrics 是逻辑像素但本机无缩放,与此前一致。
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
 fn reposition_and_show(state: &Arc<Mutex<RefCell<CandidateWinState>>>, hwnd: HWND) {
-    let (w, h, x, y, has_cand) = {
+    let (w, h, x, caret_top, y, has_cand) = {
         let g = state.lock().unwrap();
         let s = g.borrow();
         if s.all_candidates.is_empty() {
-            (0, 0, s.x, s.y, false)
+            (0, 0, s.x, s.caret_top, s.y, false)
         } else {
             // 横排单行:拼音行 + 一行候选。固定尺寸,翻页只改 scroll_offset,无残页窗口期。
             let h = PYINYIN_ROW_H + CAND_ROW_H + 6;
-            (WIN_W, h, s.x, s.y, true)
+            (WIN_W, h, s.x, s.caret_top, s.y, true)
         }
     };
     if !has_cand {
@@ -317,10 +392,14 @@ fn reposition_and_show(state: &Arc<Mutex<RefCell<CandidateWinState>>>, hwnd: HWN
         state.lock().unwrap().borrow_mut().visible = false;
         return;
     }
+    // 屏幕边界避让:光标在底部时翻到上方,右侧越界时回收。
+    const GAP: i32 = 4;
+    let work = work_area_for((x, y));
+    let (px, py) = place_window(work, (x, caret_top, y), w, h, GAP);
     unsafe {
         let _ = SetWindowPos(
             hwnd, HWND_TOPMOST,
-            x, y + 4, w, h,
+            px, py, w, h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         // 苹果式圆角:裁剪窗口为圆角矩形区域。
@@ -450,7 +529,9 @@ fn paint_candidates(hwnd: HWND) {
             let numw: Vec<u16> = num.encode_utf16().collect();
             let mut nsz = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &numw, &mut nsz);
-            let wordw: Vec<u16> = c.word.encode_utf16().collect();
+            // R2 短语联想:独立标记"▸"前缀,与普通候选视觉区分(方案第五节)。
+            let display = if c.is_phrase { format!("▸{}", c.word) } else { c.word.clone() };
+            let wordw: Vec<u16> = display.encode_utf16().collect();
             let mut wsz = SIZE::default();
             let _ = GetTextExtentPoint32W(hdc, &wordw, &mut wsz);
             // 选中候选:圆角蓝色胶囊高亮(苹果蓝),序号+词整体反白。
@@ -482,5 +563,57 @@ fn paint_candidates(hwnd: HWND) {
             let _ = DeleteObject(ui_font);
         }
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::place_window;
+
+    // 工作区 1920x1080 全屏；窗口 460x74；gap=4。
+    const WORK: (i32, i32, i32, i32) = (0, 0, 1920, 1080);
+    const W: i32 = 460;
+    const H: i32 = 74;
+    const GAP: i32 = 4;
+
+    #[test]
+    fn normal_caret_places_below() {
+        // 光标行 (300, 400, 420)，下方空间充足 → 贴下缘 + gap。
+        assert_eq!(place_window(WORK, (300, 400, 420), W, H, GAP), (300, 424));
+    }
+
+    #[test]
+    fn caret_near_bottom_flips_above() {
+        // 光标在屏幕最底部 1040-1060：下方放不下 → 翻到 caret 上缘之上。
+        // above = 1040 - 4 - 74 = 962。
+        assert_eq!(place_window(WORK, (300, 1040, 1060), W, H, GAP), (300, 962));
+    }
+
+    #[test]
+    fn flip_above_respects_work_top() {
+        // 极端：光标紧贴工作区顶部且下方也放不下(小工作区)→ 整窗夹进工作区。
+        let tiny = (0, 0, 800, 60); // 工作区高 60 < 窗高 74
+        let (x, y) = place_window(tiny, (100, 10, 30), W, H, GAP);
+        assert_eq!(x, 100.max(0).min(800 - W)); // 水平仍夹住 → 340
+        assert!(y >= 0 && y + H >= 60); // 视觉上贴边，不飞出工作区上方
+    }
+
+    #[test]
+    fn caret_near_right_edge_clamps_x() {
+        // 光标在 x=1800，窗口宽 460 → 右越界，回收到 1920-460=1460。
+        assert_eq!(place_window(WORK, (1800, 400, 420), W, H, GAP).0, 1460);
+    }
+
+    #[test]
+    fn caret_near_left_edge_keeps_x() {
+        assert_eq!(place_window(WORK, (10, 400, 420), W, H, GAP).0, 10);
+    }
+
+    #[test]
+    fn flip_uses_top_not_bottom() {
+        // 回归保护：翻到上方时用 caret.top(1040) 而非 bottom(1060)，
+        // 否则窗口会盖住正在输入的那一行。above 应为 962 而非 982。
+        let (_, y) = place_window(WORK, (300, 1040, 1060), W, H, GAP);
+        assert!(y + H + GAP <= 1040, "窗口下缘应止于 caret 上缘之上");
     }
 }

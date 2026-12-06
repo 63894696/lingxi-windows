@@ -34,11 +34,20 @@ pub struct Candidate {
     // (w - FUZZY_DEMOTE)会产生负权重;u64 接不住 → serde_json 反序列化失败
     // → 静默 unwrap_or_default 返空 → 候选清空字母上屏。
     pub weight: i64,
+    /// R2 短语联想标记(2026-12-05):true = 这是短语联想,候选窗加独立标记、
+    /// 点选上屏时通知引擎连续采纳。serde default 保证旧 DLL 的 JSON 兼容。
+    #[serde(default)]
+    pub is_phrase: bool,
 }
 
 impl Candidate {
     pub fn new(word: impl Into<String>, weight: i64) -> Self {
-        Self { word: word.into(), weight }
+        Self { word: word.into(), weight, is_phrase: false }
+    }
+
+    /// 短语联想候选(word 为纯短语文本,不带标记前缀)。
+    pub fn phrase(word: impl Into<String>) -> Self {
+        Self { word: word.into(), weight: i64::MIN, is_phrase: true }
     }
 }
 
@@ -81,12 +90,18 @@ pub fn query_and_classify(
     if h.is_null() || pb.buf.is_empty() {
         return (Vec::new(), false);
     }
-    let cands = pb.query_candidates(h);
+    let mut cands = pb.query_candidates(h);
     // exact_flag = -1:让引擎自己判词库精确命中。
     // 不能传 cands.len() —— query() 有模糊音/贪心兼底,hello/world 也能返回 50 条。
     if crate::ffi::classify_with(h, &pb.buf, -1) == 2 {
         (vec![Candidate::new(pb.buf.clone(), 0)], true)
     } else {
+        // R2 短语联想(2026-12-05):追加到候选行末位,带 is_phrase 标记。
+        // 不进空格首选(candidates[0])、不占 Tab、不改 Enter —— 只能数字键点选。
+        // 旧 DLL 无导出 → tsf_phrase_suggestions 返空 → 行为不变。
+        for p in crate::ffi::tsf_phrase_suggestions(h) {
+            cands.push(Candidate::phrase(p));
+        }
         (cands, false)
     }
 }
@@ -276,6 +291,10 @@ impl PinyinBuffer {
     /// `engine_handle` 是 `prisir_tsf_load_engine` 返的句柄,null 时直接返空 Vec
     /// (开发机无 dll/db 时静默失败,不污染用户态)。
     pub fn query_candidates(&self, engine_handle: *mut std::ffi::c_void) -> Vec<Candidate> {
+        // R1/R2 开关热更新(2026-12-05):CLI 改完 completion_prefs.json 后,
+        // 下一次查询(1s TTL 到期)即把新开关 apply 到引擎,「关掉」无需重启。
+        // TTL 内只一次 Mutex 锁不读盘;引擎为进程级单例,handle 恒定。
+        crate::completion_prefs::sync_to_engine(engine_handle);
         match self.method {
             InputMethod::Pinyin | InputMethod::Wubi => self.query_via_ffi(engine_handle),
         }

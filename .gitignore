@@ -53,3 +53,8 @@ Desktop.ini
 **/*.bak
 **/*.bak_*
 **/*.bak-*
+
+# Local tooling / test harness (contains internal notes & user-data copies)
+.workbuddy/
+_vm_install_test/
+_vm_install_test$s.png

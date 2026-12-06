@@ -262,12 +262,102 @@ fn main() {
         Some("--open-api-config") => {
             run_open_api_config(&args[2..]);
         }
+        // `--completion-config`:R1/R2 补全开关(看/改)。改完 1s 内生效,重启不回滚。
+        Some("--completion-config") => {
+            run_completion_config(&args[2..]);
+        }
         _ => {
             eprintln!("未知参数: {:?}", args.get(1));
-            eprintln!("用法: prisir_tsfsvc --version / --about <key> / --help / --query-test / --register / --register-elevated / --register-status / --unregister / --enable / --disable / --activate / --status / --method <pinyin|wubi> / --daemon / --ipc / --ipc-test / --open-api / --open-api-config");
+            eprintln!("用法: prisir_tsfsvc --version / --about <key> / --help / --query-test / --register / --register-elevated / --register-status / --unregister / --enable / --disable / --activate / --status / --method <pinyin|wubi> / --daemon / --ipc / --ipc-test / --open-api / --open-api-config / --completion-config");
             std::process::exit(1);
         }
     }
+}
+
+/// `--completion-config [子命令]` — R1/R2 补全开关持久化（2026-12-05）。
+///
+/// 无参数/show:打印当前配置 + 路径。改动子命令落盘并归一化；TSF 侧 1s TTL 热同步，
+/// 下一次按键即生效，无需重启。重启也从配置恢复（不因升级回滚）。
+fn run_completion_config(rest: &[String]) {
+    use prisiragent_ime::completion_prefs::{
+        config_path, load_config, normalize, save_config, CompletionPrefs,
+    };
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("show");
+    let mut cfg = load_config();
+
+    let changed = match sub {
+        "show" | "" => false,
+        "rerank" => {
+            let v = rest.get(1).and_then(|s| s.parse::<i32>().ok());
+            let Some(v) = v.filter(|&v| (0..=2).contains(&v)) else {
+                eprintln!("[completion-config] 用法: --completion-config rerank <0关|1弱|2强>");
+                std::process::exit(1);
+            };
+            cfg.rerank_strength = v;
+            true
+        }
+        "phrase" => {
+            let on = match rest.get(1).map(|s| s.as_str()) {
+                Some("on") | Some("1") => true,
+                Some("off") | Some("0") => false,
+                _ => {
+                    eprintln!("[completion-config] 用法: --completion-config phrase <on|off>");
+                    std::process::exit(1);
+                }
+            };
+            cfg.phrase_enabled = on;
+            true
+        }
+        "phrase-max" => {
+            let v = rest.get(1).and_then(|s| s.parse::<i32>().ok());
+            let Some(v) = v.filter(|&v| (1..=3).contains(&v)) else {
+                eprintln!("[completion-config] 用法: --completion-config phrase-max <1-3>");
+                std::process::exit(1);
+            };
+            cfg.phrase_max_candidates = v;
+            true
+        }
+        "phrase-iter" => {
+            let v = rest.get(1).and_then(|s| s.parse::<i32>().ok());
+            let Some(v) = v.filter(|&v| (0..=100).contains(&v)) else {
+                eprintln!("[completion-config] 用法: --completion-config phrase-iter <0不限|1-100>");
+                std::process::exit(1);
+            };
+            cfg.phrase_max_iterations = v;
+            true
+        }
+        "reset" => {
+            cfg = CompletionPrefs::default();
+            true
+        }
+        other => {
+            eprintln!("[completion-config] 未知子命令: {other}");
+            eprintln!("[completion-config] 接受: show | rerank <0|1|2> | phrase <on|off> | phrase-max <1-3> | phrase-iter <0-100> | reset");
+            let _ = normalize(cfg);
+            std::process::exit(1);
+        }
+    };
+
+    if changed {
+        if let Err(e) = save_config(&cfg) {
+            eprintln!("[completion-config] FAIL: {e}");
+            std::process::exit(41);
+        }
+        println!("[completion-config] 已写入；下一次按键生效（1s 内），重启不回滚。");
+    }
+
+    let cur = load_config();
+    println!(
+        "{}",
+        serde_json::json!({
+            "config_path": config_path().display().to_string(),
+            "rerank_strength": cur.rerank_strength,
+            "rerank_label": match cur.rerank_strength { 0 => "关", 1 => "弱", 2 => "强", _ => "?" },
+            "phrase_enabled": cur.phrase_enabled,
+            "phrase_max_candidates": cur.phrase_max_candidates,
+            "phrase_max_iterations": cur.phrase_max_iterations,
+        })
+    );
 }
 
 fn run_open_api_config(rest: &[String]) {

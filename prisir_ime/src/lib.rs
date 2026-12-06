@@ -12,6 +12,8 @@
 //!   punct     — P0 智能标点(ASCII→中文标点 + 引号配对状态机)
 //!   lattice   — P1 整句解码(字节跨度网格 + 束搜索,全拼/简拼/混拼/单字母统一)
 //!   s2t       — P2 简繁转换(OpenCC 数据内嵌,最长短语匹配 + 单字回退)
+//!   context_buffer — R1 词级重排:commit 自缓冲 + 失效判定(纯逻辑,无平台依赖)
+//!   spelling     — 编码层/词典层解耦:输入编码 → 全拼检索码的可插拔变换(默认 Identity)
 
 pub mod syllable;
 pub mod db;
@@ -22,6 +24,8 @@ pub mod lang;
 pub mod punct;
 pub mod lattice;
 pub mod s2t;
+pub mod context_buffer;
+pub mod spelling;
 pub mod ffi;
 
 #[cfg(target_os = "android")]

@@ -201,7 +201,28 @@ impl CikuDb {
                 reason TEXT,
                 added_at TEXT DEFAULT (datetime('now'))
             );
-            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);",
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS context_bigram (
+                prev TEXT NOT NULL,
+                next TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(prev, next)
+            );
+            CREATE INDEX IF NOT EXISTS idx_context_bigram_prev ON context_bigram(prev, count DESC);
+            CREATE TABLE IF NOT EXISTS context_phrase (
+                prev TEXT NOT NULL,
+                phrase TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(prev, phrase)
+            );
+            CREATE INDEX IF NOT EXISTS idx_context_phrase_prev ON context_phrase(prev, count DESC);
+            CREATE TABLE IF NOT EXISTS user_freq (
+                value TEXT PRIMARY KEY,
+                count INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );",
         )?;
         // 对 2026-09-04 之前建的旧 user.db(无 seq 列)补列;已存在则忽略错误。
         let _ = uc.execute_batch("ALTER TABLE user_word ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;");
@@ -223,7 +244,44 @@ impl CikuDb {
         // 2026-11-25:词库窗已去掉「屏蔽/置顶/解除」。旧版「屏蔽」写入的黑名单
         // 仍会藏词且无解除入口。一次性清掉非「用户删除」软删条目，并清空白名单。
         Self::clear_legacy_shield_lists(&uc);
+        // 2026-12-06:方案 B(个人词频渐进前移)上线前,学成词是"选一次即置顶";
+        // 上线后置顶改由 user_freq 是否达到阈值决定。老库(beta.54 及更早)根本没有
+        // user_freq 表 → 升级后所有已学词 freq=0 → **全部掉出置顶**,用户观感是
+        // "学过的词全忘了"(本机实测库有 1188 条 user_word)。
+        // 一次性把老学成词按阈值灌一次频次,让它们保持原有的置顶状态;
+        // 之后仍按新规则由真实使用累积、渐进前移。
+        Self::migrate_legacy_pin_to_freq(&uc);
         Ok((uc, alias_added))
+    }
+
+    /// 把"老式学成词"(只有 user_word、没有 user_freq 记录)补一条达到置顶门槛的频次。
+    /// 只跑一次(meta 标记);已有频次记录的词不动(`INSERT OR IGNORE`)。
+    fn migrate_legacy_pin_to_freq(uc: &Connection) {
+        const KEY: &str = "legacy_pin_to_freq_v1";
+        // 与 engine 的 PIN_THRESHOLD 保持一致:达到该值才置顶。
+        const PIN_FREQ: i64 = 5;
+        let done: bool = uc
+            .query_row(&format!("SELECT 1 FROM meta WHERE key='{KEY}'"), [], |_| {
+                Ok(true)
+            })
+            .unwrap_or(false);
+        if done {
+            return;
+        }
+        let n = uc
+            .execute(
+                "INSERT OR IGNORE INTO user_freq(value, count, updated_at)
+                 SELECT value, ?1, 0 FROM user_word WHERE value <> ''",
+                rusqlite::params![PIN_FREQ],
+            )
+            .unwrap_or(0);
+        let _ = uc.execute(
+            &format!("INSERT OR REPLACE INTO meta(key,value) VALUES('{KEY}','1')"),
+            [],
+        );
+        if n > 0 {
+            eprintln!("[prisir_ime] migrated {n} legacy learned words to pinned freq");
+        }
     }
 
     /// 清空旧「屏蔽/置顶」名单；保留 reason='用户删除'（只读安装上删除主库词的软删）。
@@ -1307,6 +1365,186 @@ impl CikuDb {
         self.conn
             .query_row("SELECT 1 FROM word_blacklist WHERE value=?1", rusqlite::params![value], |_| Ok(true))
             .unwrap_or(false)
+    }
+
+    // ── R1 词级重排:上下文 bigram(2026-12-05)────────────────────────
+    // 记录「用户在这种前文之后选了这个候选」。只写 user.db,纯本地不同步。
+    // 输入来自 engine::learn 时的 commit 上下文(前字 → 选中词首字)。
+
+    /// 累加一条 (prev, next) bigram。count 以 1 递增,不做时间衰减(对齐学成词语义)。
+    /// user.db 不可用时静默失败,不影响打字。
+    pub fn record_bigram(&self, prev: char, next: char) -> SqlResult<()> {
+        let Some(uc) = &self.user_conn else {
+            return Ok(());
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        uc.execute(
+            "INSERT INTO context_bigram(prev, next, count, updated_at) VALUES(?1, ?2, 1, ?3)
+             ON CONFLICT(prev, next) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at",
+            rusqlite::params![prev.to_string(), next.to_string(), now],
+        )?;
+        Ok(())
+    }
+
+    /// 取给定前字的 bigram 统计,按 count 降序。`limit` 通常取候选数(≤50)。
+    /// 返回 (候选首字, count)。
+    pub fn bigrams_after(&self, prev: char, limit: usize) -> Vec<(char, i64)> {
+        let Some(uc) = &self.user_conn else {
+            return Vec::new();
+        };
+        let Ok(mut st) = uc.prepare(
+            "SELECT next, count FROM context_bigram WHERE prev=?1 ORDER BY count DESC, next ASC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map(rusqlite::params![prev.to_string(), limit as i64], |r| {
+            let next: String = r.get(0)?;
+            let count: i64 = r.get(1)?;
+            Ok((next.chars().next().unwrap_or('\0'), count))
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).filter(|(c, _)| *c != '\0').collect()
+    }
+
+    /// 取全部 bigram 边(prev, next, count),按 count 降序,最多 `limit` 条。
+    /// R1 octagram 式打分需要同时查「前文尾字→候选首字」与「候选首字→候选次字」,
+    /// 逐候选两次 SQL 在热路径上太慢;一次读小表进内存建 HashMap 更稳。
+    /// 用户 bigram 表是个人级小表,limit 2000 足够覆盖。
+    pub fn all_bigrams(&self, limit: usize) -> Vec<(char, char, i64)> {
+        let Some(uc) = &self.user_conn else {
+            return Vec::new();
+        };
+        let Ok(mut st) = uc.prepare(
+            "SELECT prev, next, count FROM context_bigram ORDER BY count DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map(rusqlite::params![limit as i64], |r| {
+            let prev: String = r.get(0)?;
+            let next: String = r.get(1)?;
+            let count: i64 = r.get(2)?;
+            Ok((prev.chars().next().unwrap_or('\0'), next.chars().next().unwrap_or('\0'), count))
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok)
+            .filter(|(p, n, _)| *p != '\0' && *n != '\0')
+            .collect()
+    }
+
+    // ── 个人词频闭环(2026-12-05)────────────────────────────────
+    // 与 user_word(学成词置顶、位置锁定)是两张语义不同的表:
+    // - user_word 回答「这个词用户选过没有」(二元,置顶,seq 顺序锁定)
+    // - user_freq 回答「这个词用户选了多少次」(计数,同档内决胜,可自然沉底)
+    // 按「词本身」统计而非按输入编码:全拼/简拼/混拼打出同一个词都累加到同一行,
+    // 这样个人习惯跨输入形态生效,也支撑「长期不用自然沉底」的词表清理语义。
+
+    /// 上屏一个词 → 个人词频 +1。upsert,user.db 不可用时静默跳过。
+    pub fn record_user_freq(&self, value: &str) -> SqlResult<()> {
+        let Some(uc) = &self.user_conn else {
+            return Ok(());
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        uc.execute(
+            "INSERT INTO user_freq(value, count, updated_at) VALUES(?1, 1, ?2)
+             ON CONFLICT(value) DO UPDATE SET count=count+1, updated_at=excluded.updated_at",
+            rusqlite::params![value, now],
+        )?;
+        Ok(())
+    }
+
+    /// 批量取一批候选词的个人词频 → HashMap<词, count>。
+    /// 热路径上一次查询建表,避免逐候选 SQL。返回的 map 只含 count>0 的词。
+    /// words 为空时不查库,直接返回空 map。
+    pub fn user_freqs_for(&self, words: &[String]) -> std::collections::HashMap<String, i64> {
+        use std::collections::HashMap;
+        let mut out = HashMap::new();
+        let Some(uc) = &self.user_conn else {
+            return out;
+        };
+        if words.is_empty() {
+            return out;
+        }
+        // 分批(IN 参数上限 999,候选最多 50,正常一批就够;留防御性分批)。
+        for chunk in words.chunks(500) {
+            let marks = (1..=chunk.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT value, count FROM user_freq WHERE value IN ({marks})");
+            let Ok(mut st) = uc.prepare(&sql) else { continue };
+            let params = rusqlite::params_from_iter(chunk.iter().map(|s| s.as_str()));
+            let Ok(rows) = st.query_map(params, |r| {
+                let value: String = r.get(0)?;
+                let count: i64 = r.get(1)?;
+                Ok((value, count))
+            }) else { continue };
+            for row in rows.flatten() {
+                out.insert(row.0, row.1);
+            }
+        }
+        out
+    }
+
+    /// 取个人词频总量/最高词(诊断与词表清理用)。
+    pub fn user_freq_stats(&self) -> (usize, Option<(String, i64)>) {
+        let Some(uc) = &self.user_conn else {
+            return (0, None);
+        };
+        let total = uc
+            .query_row("SELECT COUNT(*) FROM user_freq", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+        let top = uc
+            .query_row(
+                "SELECT value, count FROM user_freq ORDER BY count DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .ok();
+        (total, top)
+    }
+
+    // ── R2 短语级:本地短语表(2026-12-05)──────────────────────────
+    // 记录「在前文尾字 X 之后,用户上屏了短语 P」。短语 = 用户实际选中的 ≥2 字串,
+    // 把 R1 的字级 bigram 提升到短语级。只写 user.db,纯本地。
+
+    /// 累加一条 (prev, phrase)。count 以 1 递增。
+    pub fn record_phrase(&self, prev: char, phrase: &str) -> SqlResult<()> {
+        let Some(uc) = &self.user_conn else {
+            return Ok(());
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        uc.execute(
+            "INSERT INTO context_phrase(prev, phrase, count, updated_at) VALUES(?1, ?2, 1, ?3)
+             ON CONFLICT(prev, phrase) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at",
+            rusqlite::params![prev.to_string(), phrase, now],
+        )?;
+        Ok(())
+    }
+
+    /// 取给定前字的短语统计,按 count 降序。limit 由 max_candidates 决定。
+    pub fn phrases_after(&self, prev: char, limit: usize) -> Vec<(String, i64)> {
+        let Some(uc) = &self.user_conn else {
+            return Vec::new();
+        };
+        let Ok(mut st) = uc.prepare(
+            "SELECT phrase, count FROM context_phrase WHERE prev=?1 ORDER BY count DESC, phrase ASC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map(rusqlite::params![prev.to_string(), limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     /// 判断词组是否在白名单中。

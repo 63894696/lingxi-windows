@@ -61,6 +61,8 @@ impl ITfEditSession_Impl for PrisirEditSession_Impl {
     /// TSF 在拿到 document 写锁后回调这里,ec 是本次合法的 edit cookie。
     /// 所有 GetStart/StartComposition/SetText/InsertText/EndComposition 都必须用 ec。
     fn DoEditSession(&self, ec: u32) -> Result<()> {
+        // 归因标记:这次 session 是我们自己的(ITfTextEditSink::OnEndEdit 据此区分内外)。
+        mark_self_edit();
         match &self.op {
             DocOp::UpdateComposition { display } => self.update_composition(ec, display),
             DocOp::Commit { text } => self.commit(ec, text),
@@ -75,6 +77,8 @@ impl PrisirEditSession_Impl {
     fn update_composition(&self, ec: u32, display: &str) -> Result<()> {
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry(&format!("EditSession: UpdateComposition display='{}'", display));
+        // 记下这次写的文本,供 OnEndEdit 归因(判断某个 edit record 是不是我们造成的)。
+        note_last_write(display);
 
         // 取 context(供后面 SetSelection 把光标设到拼音串末尾)。
         let ctx_for_sel = {
@@ -184,6 +188,8 @@ impl PrisirEditSession_Impl {
     fn commit(&self, ec: u32, text: &str) -> Result<()> {
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry(&format!("EditSession: Commit text='{}'", text));
+        // 归因用:这次写进 document 的就是 text。
+        note_last_write(text);
 
         let ctx = {
             let g = self.this.st.context.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,6 +258,9 @@ impl PrisirEditSession_Impl {
                     return Err(e);
                 }
             }
+            // R1 光标锚点:上屏后光标落在结果串末尾,记下它的屏幕位置。
+            // 下一次起笔比对 —— 用户若点了别处/按方向键挪走,语境即作废。
+            capture_caret_anchor(ec, &ctx);
             return Ok(());
         }
 
@@ -272,6 +281,8 @@ impl PrisirEditSession_Impl {
             let _ = unsafe { ctx.SetSelection(ec, std::slice::from_ref(&sel)) };
             drop(unsafe { core::mem::ManuallyDrop::take(&mut sel.range) });
         }
+        // 兜底路径同样记锚点(英文逐字母上屏也走这里)。
+        capture_caret_anchor(ec, &ctx);
         #[cfg(feature = "dllentry_log")]
         crate::com_class_factory::log_dll_entry("EditSession: Commit InsertTextAtSelection(fallback) OK");
         Ok(())
@@ -460,17 +471,19 @@ pub(crate) fn run_edit_session(
 // ──────────────────────────────────────────────────────────────────────
 
 thread_local! {
-    static CARET_RESULT: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    /// (left, top, bottom) — top 是 2026-12-05 加的,供候选窗在屏幕底部时翻到光标上方。
+    static CARET_RESULT: std::cell::Cell<Option<(i32, i32, i32)>> = const { std::cell::Cell::new(None) };
 }
 
-/// 读 composition range(打字时光标处)的屏幕坐标,用于把候选窗定位到光标下方。
+/// 读 composition range(打字时光标处)的屏幕矩形,用于把候选窗定位到光标附近。
+/// 返回 (left, top, bottom):bottom 供正常放下方,top 供底部空间不足时翻到上方。
 /// ITfContextView::GetTextExt 必须在 edit session 里调,故走只读 session。
 /// 无 composition(没在打字)→ None,调用方退化为鼠标位置。
 pub(crate) fn query_caret_screen_pos(
     tid: u32,
     ctx: &ITfContext,
     range: Arc<Mutex<Option<ITfRange>>>,
-) -> Option<(i32, i32)> {
+) -> Option<(i32, i32, i32)> {
     let session: ITfEditSession = CaretQuerySession { ctx: ctx.clone(), range }.into();
     let flags = TF_ES_SYNC | TF_ES_READ;
     // 2026-09-02 回删卡顿定位:光标坐标查询也走同步 session,量化其耗时。
@@ -500,8 +513,213 @@ impl ITfEditSession_Impl for CaretQuerySession_Impl {
         let mut rc = RECT::default();
         let mut clipped = BOOL::default();
         unsafe { view.GetTextExt(ec, &range, &mut rc, &mut clipped) }?;
-        // 候选窗放 range 下缘(屏幕坐标,top-left 原点是屏幕)。
-        CARET_RESULT.with(|c| c.set(Some((rc.left, rc.bottom))));
+        // 候选窗默认放 range 下缘;top 一并返回,供底部空间不足时翻到光标上方。
+        // (屏幕坐标,top-left 原点是屏幕。)
+        CARET_RESULT.with(|c| c.set(Some((rc.left, rc.top, rc.bottom))));
         Ok(())
+    }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// ITfTextEditSink 归因 + R1 光标锚点(2026-12-05)
+// ──────────────────────────────────────────────────────────────────────
+//
+// 这里解决 R1/R2 语境缓冲的「什么时候该作废」问题,两条互补通道:
+//
+// **1. 外部文本改动通道(ITfTextEditSink::OnEndEdit)** — TSF 对每一次 edit session
+//    结束时都回调,包括我们自己的上屏/组合刷新。归因错了后果不对称:
+//      - 把自己的上屏判成外部 → 每次上屏后清空语境 → R1 静默失效(严重);
+//      - 把外部改动判成自己 → 漏一次作废(轻微)。
+//    故归因策略保守,三级判定:
+//      a. 刚跑完自己的 RW session(SELF_EDIT_GRACE_MS 内)→ 自己的;
+//      b. edit record 里没有文本变化(纯属性变更,如组合下划线)→ 自己的(不影响语境);
+//      c. edit record 的文本与我们最近一次写入的内容吻合 → 自己的;
+//      其余才判外部。取不到 edit record / 枚举失败一律按「自己的」处理,宁漏不误杀。
+//
+// **2. 光标移动通道(锚点比对)** — TSF 对纯光标移动(点击/方向键)不产生 edit record,
+//    OnEndEdit 收不到任何通知。故上屏时把光标屏幕位置记成锚点,下一次起笔时比对:
+//    位置变了 = 用户把光标挪走了 → 作废缓冲。全部用已验证可用的
+//    GetSelection + ITfContextView::GetTextExt,不依赖 windows-rs 里那批
+//    带 out-param 的 IsEqual*/IsEmpty 布尔方法(其 ABI 与本机 msctf.h 不一致)。
+
+/// 我们最近一次跑「自己发起的」读写 edit session 的时刻。
+static SELF_EDIT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// 最近一次写进 document 的文本(组合刷新写拼音、上屏写结果串),用于 OnEndEdit 归因。
+static LAST_WRITE: Mutex<Option<String>> = Mutex::new(None);
+
+/// 上屏后光标所在屏幕位置(锚点)。None = 没测到 → 下次不做比对(不误判)。
+static CARET_ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// 自己的 edit session 的「宽容窗口」。TF_ES_SYNC 下 OnEndEdit 正常在本调用栈内送达;
+/// 留 500ms 是为宿主排队/异步投递兜底。窗口内到的回调一律认作自己的编辑。
+const SELF_EDIT_GRACE_MS: u128 = 500;
+
+/// 锚点比对容差(像素)。同一位置两次 GetTextExt 应完全一致,留 2px 吸收取整差异。
+const ANCHOR_TOLERANCE: i32 = 2;
+
+/// 光标是否离开了锚点(纯函数,可单测)。
+fn anchor_moved(anchor: (i32, i32), caret: (i32, i32)) -> bool {
+    (caret.0 - anchor.0).abs() > ANCHOR_TOLERANCE
+        || (caret.1 - anchor.1).abs() > ANCHOR_TOLERANCE
+}
+
+fn mark_self_edit() {
+    *SELF_EDIT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+fn note_last_write(text: &str) {
+    *LAST_WRITE.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
+}
+
+/// 上一次自己发起的 edit session 是否就在刚才(OnEndEdit 归因用,见段首注释)。
+pub(crate) fn self_edit_recent() -> bool {
+    match *SELF_EDIT_AT.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(t) => t.elapsed().as_millis() < SELF_EDIT_GRACE_MS,
+        None => false,
+    }
+}
+
+/// 这次 OnEndEdit 是不是我们自己造成的。无法判断时返回 true(保守:不误杀 R1)。
+pub(crate) fn end_edit_is_ours(record: Option<&ITfEditRecord>, ec: u32) -> bool {
+    if self_edit_recent() {
+        return true;
+    }
+    let last = LAST_WRITE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(record) = record else { return true };
+    let Ok(enum_ranges) = (unsafe {
+        record.GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, &[])
+    }) else {
+        return true;
+    };
+    let mut ranges: [Option<ITfRange>; 8] = Default::default();
+    let mut fetched: u32 = 0;
+    let got = unsafe { enum_ranges.Next(&mut ranges, &mut fetched) };
+    if got.is_err() || fetched == 0 {
+        // 没有文本变化 → 纯属性变更(组合下划线、显示属性),不改变「上一句是什么」。
+        return true;
+    }
+    let Some(expect) = last.filter(|s| !s.is_empty()) else {
+        // 没记录过自己写了什么 → 无从比对,按自己的处理(宁可漏作废)。
+        return true;
+    };
+    let mut readable = false;
+    for r in ranges.iter().take(fetched as usize).flatten() {
+        let mut buf = [0u16; 256];
+        let mut n: u32 = 0;
+        if unsafe { r.GetText(ec, TF_TF_IGNOREEND, &mut buf, &mut n) }.is_err() || n == 0 {
+            continue;
+        }
+        readable = true;
+        let text = String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]);
+        // 宿主可能把变化范围报得比我们写的更宽,故用包含判断而非相等。
+        if text.contains(expect.as_str()) {
+            return true;
+        }
+    }
+    // 一条文本都读不出来 → 无从判断,按自己的处理(保守:宁可漏作废,不可误杀 R1)。
+    !readable
+}
+
+/// 上屏成功后,把光标屏幕位置记成锚点。取不到就清空锚点(宁可不判断,不误判)。
+fn capture_caret_anchor(ec: u32, ctx: &ITfContext) {
+    let mut sel: [TF_SELECTION; 1] = [TF_SELECTION::default()];
+    let mut fetched: u32 = 0;
+    let got = unsafe { ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) };
+    let anchor = if got.is_ok() && fetched > 0 {
+        // GetSelection 把 range 写进 out 数组;ManuallyDrop 只是满足 FFI 布局,须显式取走。
+        let r: Option<ITfRange> = unsafe { core::mem::ManuallyDrop::take(&mut sel[0].range) };
+        r.and_then(|r| {
+            let _ = unsafe { r.Collapse(ec, TF_ANCHOR_END) };
+            let view = unsafe { ctx.GetActiveView() }.ok()?;
+            let mut rc = RECT::default();
+            let mut clipped = BOOL::default();
+            unsafe { view.GetTextExt(ec, &r, &mut rc, &mut clipped) }.ok()?;
+            Some((rc.left, rc.top))
+        })
+    } else {
+        None
+    };
+    *CARET_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = anchor;
+    #[cfg(feature = "dllentry_log")]
+    crate::com_class_factory::log_dll_entry(&format!("EditSession: caret anchor = {:?}", anchor));
+}
+
+thread_local! {
+    /// 0 = 没测到 / 1 = 光标仍在锚点 / 2 = 已移走
+    static ANCHOR_PROBE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// 起笔前判断光标是否已离开上次上屏位置。true = 移走(语境作废)。
+/// 没有锚点、拿不到 selection、session 跑不起来 → 一律 false(不误判)。
+pub(crate) fn caret_moved_from_anchor(tid: u32, ctx: &ITfContext) -> bool {
+    let Some(anchor) = *CARET_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    ANCHOR_PROBE.with(|c| c.set(0));
+    let session: ITfEditSession = AnchorProbeSession { ctx: ctx.clone(), anchor }.into();
+    // 只读 session,同步等结果(起笔时要用它决定本次候选是否复用语境)。
+    match unsafe { ctx.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READ) } {
+        Ok(hr) if hr.is_ok() => {}
+        _ => return false,
+    }
+    ANCHOR_PROBE.with(|c| c.get()) == 2
+}
+
+/// 只读取 selection 的屏幕位置,与锚点比对。不碰 document,不产生 edit record。
+#[windows::core::implement(ITfEditSession)]
+struct AnchorProbeSession {
+    ctx: ITfContext,
+    anchor: (i32, i32),
+}
+
+impl ITfEditSession_Impl for AnchorProbeSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> Result<()> {
+        let mut sel: [TF_SELECTION; 1] = [TF_SELECTION::default()];
+        let mut fetched: u32 = 0;
+        let got = unsafe { self.this.ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) };
+        if got.is_err() || fetched == 0 {
+            return Ok(());
+        }
+        let Some(r) = (unsafe { core::mem::ManuallyDrop::take(&mut sel[0].range) }) else {
+            return Ok(());
+        };
+        let _ = unsafe { r.Collapse(ec, TF_ANCHOR_END) };
+        let view: ITfContextView = unsafe { self.this.ctx.GetActiveView() }?;
+        let mut rc = RECT::default();
+        let mut clipped = BOOL::default();
+        unsafe { view.GetTextExt(ec, &r, &mut rc, &mut clipped) }?;
+        let a = self.this.anchor;
+        let moved = anchor_moved(a, (rc.left, rc.top));
+        ANCHOR_PROBE.with(|c| c.set(if moved { 2 } else { 1 }));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::anchor_moved;
+
+    #[test]
+    fn same_position_not_moved() {
+        assert!(!anchor_moved((100, 200), (100, 200)));
+    }
+
+    #[test]
+    fn within_tolerance_not_moved() {
+        // 取整差异 1-2px 不应判成移动(否则每次起笔都误清语境)。
+        assert!(!anchor_moved((100, 200), (102, 198)));
+    }
+
+    #[test]
+    fn horizontal_move_detected() {
+        // 同一行内把光标点到别处:top 不变、left 变 → 必须判移动。
+        assert!(anchor_moved((100, 200), (300, 200)));
+    }
+
+    #[test]
+    fn vertical_move_detected() {
+        // 换行:left 可能相同,top 变 → 必须判移动。
+        assert!(anchor_moved((100, 200), (100, 260)));
     }
 }

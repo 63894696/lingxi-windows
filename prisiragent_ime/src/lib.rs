@@ -35,6 +35,7 @@ pub mod register;
 pub mod daemon;
 pub mod ipc;
 pub mod open_api;
+pub mod completion_prefs; // R1/R2 补全开关配置持久化(2026-12-05,写盘+启动恢复)
 pub mod about;
 pub mod about_window;
 pub mod openapi_window; // 开放 API 设置窗（开关 + 端口，对齐 Linux prisir_openapi_ui）

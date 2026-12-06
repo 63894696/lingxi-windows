@@ -70,6 +70,18 @@ type FnToTrad = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
 type FnScript = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnSetScript = unsafe extern "C" fn(*mut c_void, i32);
 type FnCycleScript = unsafe extern "C" fn(*mut c_void) -> i32;
+// R1 词级重排(2026-12-05):旧引擎 DLL 无这些导出 → Option,缺则功能静默降级为关。
+type FnSetRerank = unsafe extern "C" fn(*mut c_void, i32);
+type FnRerankStrength = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnCommitText = unsafe extern "C" fn(*mut c_void, *const c_char);
+type FnInvalidateCtx = unsafe extern "C" fn(*mut c_void, i32);
+type FnCtxBackspace = unsafe extern "C" fn(*mut c_void, i32);
+type FnContextTail = unsafe extern "C" fn(*mut c_void, i32) -> *mut c_char;
+// R2 短语联想(2026-12-05):旧引擎 DLL 无这些导出 → Option,缺则静默降级。
+type FnPhraseSuggest = unsafe extern "C" fn(*mut c_void) -> *mut c_char;
+type FnSetPhraseCfg = unsafe extern "C" fn(*mut c_void, i32, i32, i32);
+type FnPhraseNotify = unsafe extern "C" fn(*mut c_void);
+type FnPhraseAccepted = unsafe extern "C" fn(*mut c_void, *const c_char);
 
 // ============================================================
 // ImeDll — 包装好的 DLL 句柄 + 函数指针集合
@@ -116,6 +128,18 @@ pub(crate) struct ImeDll {
     script: Option<FnScript>,
     set_script: Option<FnSetScript>,
     cycle_script: Option<FnCycleScript>,
+    /// R1 词级重排:旧引擎 DLL 无这些导出 → None 时功能静默关闭。
+    set_rerank: Option<FnSetRerank>,
+    rerank_strength: Option<FnRerankStrength>,
+    commit_text: Option<FnCommitText>,
+    invalidate_ctx: Option<FnInvalidateCtx>,
+    ctx_backspace: Option<FnCtxBackspace>,
+    context_tail: Option<FnContextTail>,
+    /// R2 短语联想:旧引擎 DLL 无这些导出 → None 时静默关闭。
+    phrase_suggest: Option<FnPhraseSuggest>,
+    set_phrase_cfg: Option<FnSetPhraseCfg>,
+    phrase_accepted: Option<FnPhraseAccepted>,
+    phrase_dismissed: Option<FnPhraseNotify>,
 }
 
 // `HMODULE` 内部是 `*mut c_void`,不天然 Send/Sync。但本 IME 是进程内 COM 单线程服务,
@@ -210,6 +234,16 @@ unsafe fn try_load_ime_dll() -> Result<ImeDll, String> {
         script: sym_opt!("prisir_ime_script", FnScript),
         set_script: sym_opt!("prisir_ime_set_script", FnSetScript),
         cycle_script: sym_opt!("prisir_ime_cycle_script", FnCycleScript),
+        set_rerank: sym_opt!("prisir_ime_set_rerank_strength", FnSetRerank),
+        rerank_strength: sym_opt!("prisir_ime_rerank_strength", FnRerankStrength),
+        commit_text: sym_opt!("prisir_ime_commit_text", FnCommitText),
+        invalidate_ctx: sym_opt!("prisir_ime_invalidate_context", FnInvalidateCtx),
+        ctx_backspace: sym_opt!("prisir_ime_context_backspace", FnCtxBackspace),
+        context_tail: sym_opt!("prisir_ime_context_tail", FnContextTail),
+        phrase_suggest: sym_opt!("prisir_ime_phrase_suggestions", FnPhraseSuggest),
+        set_phrase_cfg: sym_opt!("prisir_ime_set_phrase_config", FnSetPhraseCfg),
+        phrase_accepted: sym_opt!("prisir_ime_phrase_accepted", FnPhraseAccepted),
+        phrase_dismissed: sym_opt!("prisir_ime_phrase_dismissed", FnPhraseNotify),
     })
 }
 
@@ -411,6 +445,121 @@ pub extern "C" fn prisir_tsf_learn(handle: *mut c_void, input: *const c_char, se
     if let Ok(dll) = load_ime_dll() {
         unsafe { (dll.learn)(handle, input, selected) };
     }
+}
+
+// ── R1 词级重排公开 API(2026-12-05)───────────────────────────────────
+// 旧引擎 DLL 无对应导出时静默降级(功能关闭),不影响基础打字。
+
+/// 设置重排强度(0关/1弱/2强)。返回是否成功(UI 据此提示"引擎过旧")。
+pub(crate) fn tsf_set_rerank_strength(handle: *mut c_void, strength: i32) -> bool {
+    match load_ime_dll() {
+        Ok(dll) => match dll.set_rerank {
+            Some(f) => { unsafe { f(handle, strength) }; true }
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn tsf_rerank_strength(handle: *mut c_void) -> i32 {
+    match load_ime_dll() {
+        Ok(dll) => dll.rerank_strength.map(|f| unsafe { f(handle) }).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// 候选上屏 → 写入自缓冲。仅中文候选调用。
+pub(crate) fn tsf_commit_text(handle: *mut c_void, text: &str) {
+    if let (Ok(dll), Ok(c)) = (load_ime_dll(), CString::new(text)) {
+        if let Some(f) = dll.commit_text {
+            unsafe { f(handle, c.as_ptr()) };
+        }
+    }
+}
+
+/// 上下文失效: reason 0=光标移动 1=删除 2=失焦 3=切应用 4=空闲。
+pub(crate) fn tsf_invalidate_context(handle: *mut c_void, reason: i32) {
+    if let Ok(dll) = load_ime_dll() {
+        if let Some(f) = dll.invalidate_ctx {
+            unsafe { f(handle, reason) };
+        }
+    }
+}
+
+// ── R2 短语联想公开 API(2026-12-05)───────────────────────────────────
+// 旧引擎 DLL 无对应导出时静默降级(返回空列表),不影响基础打字。
+
+/// 取短语联想候选。返回 Vec<String>,旧 DLL 无导出时为空。
+pub(crate) fn tsf_phrase_suggestions(handle: *mut c_void) -> Vec<String> {
+    let Ok(dll) = load_ime_dll() else { return Vec::new() };
+    let Some(f) = dll.phrase_suggest else { return Vec::new() };
+    let p = unsafe { f(handle) };
+    let Some(s) = take_ts_string(p) else { return Vec::new() };
+    serde_json::from_str(&s).unwrap_or_default()
+}
+
+/// 配置短语联想三元开关。返回是否成功。
+pub(crate) fn tsf_set_phrase_config(
+    handle: *mut c_void,
+    enabled: i32,
+    max_candidates: i32,
+    max_iterations: i32,
+) -> bool {
+    match load_ime_dll() {
+        Ok(dll) => match dll.set_phrase_cfg {
+            Some(f) => { unsafe { f(handle, enabled, max_candidates, max_iterations) }; true }
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// 采纳了一条短语联想 → 连续次数 +1,并记录短语用于 30s 去重。
+pub(crate) fn tsf_phrase_accepted(handle: *mut c_void, phrase: &str) {
+    if let (Ok(dll), Ok(c)) = (load_ime_dll(), CString::new(phrase)) {
+        if let Some(f) = dll.phrase_accepted {
+            unsafe { f(handle, c.as_ptr()) };
+        }
+    }
+}
+
+/// 选了普通候选 → 连续次数清零。
+pub(crate) fn tsf_phrase_dismissed(handle: *mut c_void) {
+    if let Ok(dll) = load_ime_dll() {
+        if let Some(f) = dll.phrase_dismissed {
+            unsafe { f(handle) };
+        }
+    }
+}
+
+pub(crate) fn tsf_context_backspace(handle: *mut c_void, n: i32) {
+    if let Ok(dll) = load_ime_dll() {
+        if let Some(f) = dll.ctx_backspace {
+            unsafe { f(handle, n) };
+        }
+    }
+}
+
+pub(crate) fn tsf_context_tail(handle: *mut c_void, n: i32) -> Option<String> {
+    let dll = load_ime_dll().ok()?;
+    let f = dll.context_tail?;
+    crate::ffi::take_ts_string(unsafe { f(handle, n) })
+}
+
+/// 取 DLL 返回的 C 字符串并释放(内部工具,对齐 free_string 语义)。
+fn take_ts_string(p: *mut c_char) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    unsafe {
+        if let Ok(dll) = load_ime_dll() {
+            (dll.free_string)(p); // DLL 返回的串必须由 DLL 自己释放
+        } else {
+            drop(CString::from_raw(p));
+        }
+    }
+    Some(s)
 }
 
 /// 释放 `prisir_tsf_query` / `_smart_sentence` 返回的字符串。

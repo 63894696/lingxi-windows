@@ -15,6 +15,7 @@
 Unicode true
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 ; ---- 可由命令行覆盖 ----
 !ifndef VERSION
@@ -95,27 +96,83 @@ Section "安装" SEC01
     ;   File 覆盖写不动会弹「无法打开要写入的文件」。File 不支持 /REBOOTOK,
     ;   故先把旧文件 Rename 成 .old_inst(rename 对被映射的 DLL 可行),
     ;   腾出原名让 File 写新版;.old_inst 由卸载/下次安装清理。对齐部署 rename-swap 实战。
+    ;
+    ; 2026-12-06 加固(VM 真机复现):固定备份名 .old_inst 有两个致命问题 ——
+    ;   ① 上次安装留下的 .old_inst 若仍被映射占用 → Delete 失败(静默返 0),
+    ;      此时 Rename 到**同名** .old_inst 也失败(目标已存在)→ File 写新版失败
+    ;      → 表现为「装上了但仍是旧 DLL」, 升级实际没生效;
+    ;   ② 每次安装都往同一目录堆 .old_inst, 无人清理时越积越多。
+    ;   改为:备份名带随机后缀(.old_inst_<rand>), 且无论成败都用 /REBOOTOK
+    ;   清理上一轮的备份;Rename 失败则直接删原文件再让 File 写(文件没被锁时可行)。
     SetOverwrite on
-    ${If} ${FileExists} "$INSTDIR\prisir_ime_tsf.dll"
-        Delete "$INSTDIR\prisir_ime_tsf.dll.old_inst"
-        Rename "$INSTDIR\prisir_ime_tsf.dll" "$INSTDIR\prisir_ime_tsf.dll.old_inst"
-    ${EndIf}
-    ${If} ${FileExists} "$INSTDIR\prisir_ime.dll"
-        Delete "$INSTDIR\prisir_ime.dll.old_inst"
-        Rename "$INSTDIR\prisir_ime.dll" "$INSTDIR\prisir_ime.dll.old_inst"
-    ${EndIf}
-    ${If} ${FileExists} "$INSTDIR\prisir_tsfsvc.exe"
-        Delete "$INSTDIR\prisir_tsfsvc.exe.old_inst"
-        Rename "$INSTDIR\prisir_tsfsvc.exe" "$INSTDIR\prisir_tsfsvc.exe.old_inst"
-    ${EndIf}
-    ${If} ${FileExists} "$INSTDIR\prisir_hw.exe"
-        Delete "$INSTDIR\prisir_hw.exe.old_inst"
-        Rename "$INSTDIR\prisir_hw.exe" "$INSTDIR\prisir_hw.exe.old_inst"
-    ${EndIf}
+    ; 2026-12-06 加固(VM 真机复现 + Claude Opus 4.6 评审):
+    ;
+    ; 故障链(旧实现用固定备份名 .old_inst):
+    ;   ① 上次安装留下的 .old_inst 仍被映射占用 → Delete 失败(NSIS 静默返 0),
+    ;      此时 Rename 到**同名** .old_inst 也失败(目标已存在)→ File 写新版失败
+    ;      → 表现为「装上了但仍是旧 DLL」, 升级实际没生效;
+    ;   ② 每次安装都往同一目录堆 .old_inst, 无人清理时越积越多。
+    ;
+    ; 评审指出旧写法的三个硬伤:
+    ;   - NSIS **没有 $RANDOM** 变量(会被当未定义普通变量 → 空串),
+    ;     "随机后缀"实际退化成固定名, 完全没解决问题;
+    ;   - NSIS 的 **Delete 不支持通配符**, "清理所有旧备份"那条指令一直静默失败;
+    ;   - 对被映射的 DLL: Rename(同卷)可行, 但 **Delete 必失败**, 所以
+    ;     "Rename 失败 → Delete → File 覆盖"是一条死路。
+    ;
+    ; 现方案: 暂存 + 改名换入(staging + rename-into-place)
+    ;   1) 新文件先 File 到 $INSTDIR\.staging\(全新路径, 永不失败);
+    ;   2) 旧文件 Rename 成唯一备份名(同卷 rename 对被映射文件可行);
+    ;      唯一后缀用 GetTickCount —— NSIS 无 $RANDOM;
+    ;   3) staging 的新文件 Rename 成正式名(此时正式名已空, 必成功);
+    ;   4) 兜底: 若旧文件连 Rename 都失败(极罕见), 用 MoveFileEx 的
+    ;      MOVEFILE_DELAY_UNTIL_REBOOT 排队到重启替换, 并提示用户重启。
+    SetOutPath "$INSTDIR\.staging"
     File "${SRC}\prisir_tsfsvc.exe"
     File "${SRC}\prisir_ime_tsf.dll"
     File "${SRC}\prisir_ime.dll"
     File "${SRC}\prisir_hw.exe"
+    SetOutPath "$INSTDIR"
+
+    ; 逐个换入。用 !macro + !insertmacro 避免 4 段重复代码;
+    ; (不能用 ${ForEach}: NSIS 的 ForEach 是**数值递增**循环, 不是遍历列表;
+    ;  也不能在 !macro 里放 label —— 两次 !insertmacro 会导致 label 重名。)
+    !macro SwapCoreFile _fname
+      ; 老版本安装器用固定名 .old_inst 做备份, 这里先清掉(无通配符, 名字是确定的;
+      ; /REBOOTOK 让仍被映射的那个排到重启删 —— Delete 对映射文件会失败)。
+      Delete /REBOOTOK "$INSTDIR\${_fname}.old_inst"
+      ; 2) 旧文件挪走(被映射也能 rename)。唯一后缀用 GetTickCount ——
+      ;    NSIS 没有 $RANDOM(会被当未定义普通变量 → 空串)。
+      ${If} ${FileExists} "$INSTDIR\${_fname}"
+        System::Call 'kernel32::GetTickCount() i.r0'
+        Rename "$INSTDIR\${_fname}" "$INSTDIR\${_fname}.old_inst_$0"
+      ${EndIf}
+      ; 3) staging → 正式名(此时正式名已空, 必成功)
+      ${If} ${FileExists} "$INSTDIR\.staging\${_fname}"
+        Rename "$INSTDIR\.staging\${_fname}" "$INSTDIR\${_fname}"
+      ${EndIf}
+      ; 4) 兜底: 正式名仍被占(旧文件 rename 失败) → 排队到重启替换
+      ${If} ${FileExists} "$INSTDIR\.staging\${_fname}"
+        DetailPrint "${_fname} 仍被其他进程占用, 已登记为重启后替换。"
+        System::Call 'kernel32::MoveFileExW(w "$INSTDIR\.staging\${_fname}", w "$INSTDIR\${_fname}", i 0x1|0x4) i.r1'
+        ${If} $1 != 0
+          DetailPrint "  → 将在下次重启时完成替换。"
+        ${EndIf}
+      ${EndIf}
+      ; 5) 清掉本次换出的备份 —— 必须复用上面那个 $0(同一次 GetTickCount)。
+      ;    原先另开一个宏重新取 tick, 两次调用毫秒值可能不同 → 删的是错文件,
+      ;    备份会永久残留。这是我自己引入又自查出来的 bug。
+      Delete /REBOOTOK "$INSTDIR\${_fname}.old_inst_$0"
+    !macroend
+    !insertmacro SwapCoreFile "prisir_ime_tsf.dll"
+    !insertmacro SwapCoreFile "prisir_ime.dll"
+    !insertmacro SwapCoreFile "prisir_tsfsvc.exe"
+    !insertmacro SwapCoreFile "prisir_hw.exe"
+    ; staging 用完即清(里面剩下的都是排队中的, /REBOOTOK 保证最终清掉)
+    RMDir /r "$INSTDIR\.staging"
+    ; 注意: 4 个核心二进制已在上面 staging → swap 换入完毕, 此处**不得**再写
+    ; File 指令 —— 那会在 swap 之后又直接覆写刚换好的文件(此时可能已被
+    ; ctfmon/explorer 映射) → 安装失败。其余非占用型文件照旧在这里落盘。
     File "${SRC}\VERSION.txt"
 
     ; ---- 拼音输入法 Python 源码(供 prisir_ime.dll 外部加载/热重载) ----
