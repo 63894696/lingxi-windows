@@ -58,3 +58,9 @@ Desktop.ini
 .workbuddy/
 _vm_install_test/
 _vm_install_test$s.png
+
+# Installer stage binaries: build artefacts (build_release.sh regenerates the Rust
+# ones; the voice exe is a prebuilt component per installer/BUILD.md). Keeping them
+# out of git avoids ~88MB per release revision.
+**/installer/stage/**/*.exe
+**/installer/stage/**/*.dll

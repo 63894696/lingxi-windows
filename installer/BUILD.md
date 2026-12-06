@@ -57,6 +57,7 @@ MSVC 环境经 `installer/_cargo_release.bat` 桥接（Git Bash 调 cmd 时嵌�
 | 词库 `ciku.db` | `installer/stage/models/ciku.db`（174MB） | phrase 187 万 + pinyin 33 万 + wubi86 13.7 万；含 `word_blacklist`/`word_whitelist` 表（**必须预置**，只读连接上建表会让引擎返回 NULL → 整只输入法哑掉） |
 | 词库备份 | `installer/stage/models/ciku.db.bak_*` | `.bak_jpfix`（jp 修复前）、`.bak_before_terms`（术语入库前） |
 | 语音 `lingxi_voice.exe` + SenseVoice 模型 | `installer/stage/voice/` | 模型 `model.onnx`/`tokens.json` 走 gitignore |
+| Rust 产物 4 件（引擎/外壳/服务/硬件条） | `installer/stage/` | **2026-12-06 起不入库**（曾在库内，每版累积约 88MB）。`build_release.sh` 每次都从 `target/release` 重新拷贝，见第 3 节；因此**首次 clone 后必须先跑一次 `build_release.sh` 才能打包** |
 | Python 前端 .py（外挂/诊断用） | `${LINGXIME_PY_SRC:-~/voice_input/lingxi_ime}` | 构建时复制进 `stage/lingxi_ime/`，仓库不存副本（避免第二份真相） |
 
 ## 5. 校验清单（脚本自动跑，任一失败即中止）
