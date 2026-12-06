@@ -72,3 +72,8 @@ prisir_ime/t9_index.txt
 voice_input/rime-ice/cn_dicts/
 voice_input/rime-ice/radical_pinyin.dict.yaml
 voice_input/rime-ice/en_dicts/
+
+# t9 word lists: legacy artefacts from the Android/Linux ports, no code reference
+# (data/s2t.txt + t2s.txt are compile-time include_str! deps, do NOT ignore them)
+prisir_ime/t9_zh.txt
+prisir_ime/t9_en.txt
