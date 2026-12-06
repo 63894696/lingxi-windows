@@ -64,3 +64,11 @@ _vm_install_test$s.png
 # out of git avoids ~88MB per release revision.
 **/installer/stage/**/*.exe
 **/installer/stage/**/*.dll
+
+# Generated / duplicated data (2026-12-06)
+prisir_ime/t9_index.txt
+# rime-ice dictionaries are duplicated outside the repo at ~/voice_input/rime-ice;
+# the importer script only reads that copy. LICENSE stays for attribution.
+voice_input/rime-ice/cn_dicts/
+voice_input/rime-ice/radical_pinyin.dict.yaml
+voice_input/rime-ice/en_dicts/
