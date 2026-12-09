@@ -998,16 +998,16 @@ class LingXiApp:
             tone = STYLE_CONFIG.get("tone", "neutral")
             if level == "raw":
                 return text
-            # 轻度整理:去口语词、补标点
+            # 轻度整理:去口语词(标点不补 —— SenseVoice 输出自带正确标点,
+            # 2026-12-10 对齐 Linux 端:raw 文本直接上屏。旧版无条件补"。"导致
+            # 问句"为什么？"被追加成"为什么？。";尤其排除列表只有半角 ?/! 漏了全角 ？/！)
             if level in ("light", "deep"):
                 # 去常见口语填充词
                 fillers = ["嗯", "啊", "呃", "那个", "就是", "然后"]
                 for f in fillers:
                     text = text.replace(f, "")
-                # 简单标点规整
+                # 简单空格规整(标点原样保留)
                 text = text.replace("  ", " ").strip()
-                if text and not text.endswith(("。", "!", "?", ".", "!", "?")):
-                    text += "。"
             # 深度整理:接大模型(暂未启用,预留接口)
             if level == "deep" and STYLE_CONFIG.get("llm_polish"):
                 # TODO: 接入 Prisir 大模型润色

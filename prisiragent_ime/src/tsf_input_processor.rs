@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::TextServices::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_SHIFT};
 
 // ──────────────────────────────────────────────────────────────────────
 // 常量
@@ -48,12 +48,20 @@ fn shift_is_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// Ctrl 当前是否按下(实时物理态,同 shift_is_down 套路)。
+/// Ctrl 当前是否按下。
 /// 2026-09-02 修「Ctrl 组合键失效」:wants_key_state 对 A-Z 无条件吃,Ctrl+C/V/Z 被吞。
-/// 用 GetAsyncKeyState(VK_CONTROL) 实时判,按下时对字母/数字/标点放行给 app(参考外挂式
-/// app_debug.py 的 PASS-THRU letter 逻辑)。VK_CONTROL=0x11 是左右 Ctrl 归并后的通用键。
+/// 2026-12-10 修「语音上屏出 v/中」:语音程序用 pyautogui.hotkey('ctrl','v') 注入粘贴键,
+/// 诊断日志实测同一毫秒到达 TSF 时 GetAsyncKeyState(VK_CONTROL) 仍为 false(注入键的
+/// 异步全局态传播有延迟),V 被当字母吞进拼音候选栏。改为**两个 API 并集**:
+/// - GetAsyncKeyState: 真实物理键,驱动级态,保持原有行为不变(不影响日常 Ctrl+C/V/A)
+/// - GetKeyState: 线程消息队列态,Ctrl 按下消息先于 V 被队列处理,合成键也能读到
+/// 只改 Ctrl(不动 shift_is_down —— #104 的 VM Shift+- 老 bug 是它从 GetKeyState 换成
+/// GetAsyncKeyState 修的,不能回退)。VK_CONTROL=0x11 是左右 Ctrl 的归并码。
 fn ctrl_is_down() -> bool {
-    unsafe { (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0 }
+    unsafe {
+        ((GetAsyncKeyState(0x11) as u16 & 0x8000) != 0)
+            || ((GetKeyState(0x11) as u16 & 0x8000) != 0)
+    }
 }
 
 /// Alt 当前是否按下(VK_MENU=0x12,实时物理态)。Alt+字母 = 菜单/快捷键,必须放行。
