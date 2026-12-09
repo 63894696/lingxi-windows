@@ -120,10 +120,25 @@ fn create_window() -> Result<HWND> {
     let hinst = unsafe { GetModuleHandleW(None) }?;
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     let ex = WS_EX_TOPMOST;
+    // WIN_W/WIN_H 是「客户区」设计尺寸(paint 与 apply_btn_rect 都按客户区坐标画)。
+    // CreateWindowExW 收的是「含标题栏+边框」的外框尺寸,直接传 WIN_W/WIN_H 会让
+    // 客户区缩水一圈 —— 底部「应用」按钮贴边甚至被裁、右侧距边缘只剩几 px。
+    // 用 AdjustWindowRectEx 反算外框尺寸,保证客户区恰好 = WIN_W × WIN_H。
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: WIN_W,
+        bottom: WIN_H,
+    };
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut outer, style, false, ex);
+    }
+    let outer_w = outer.right - outer.left;
+    let outer_h = outer.bottom - outer.top;
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let x = (sw - WIN_W) / 2;
-    let y = (sh - WIN_H) / 2;
+    let x = (sw - outer_w) / 2;
+    let y = (sh - outer_h) / 2;
     let cn = wcs(WIN_CLASS);
     let ti = wcs(WIN_TITLE);
     unsafe {
@@ -134,8 +149,8 @@ fn create_window() -> Result<HWND> {
             style,
             x,
             y,
-            WIN_W,
-            WIN_H,
+            outer_w,
+            outer_h,
             None,
             None,
             hinst,
