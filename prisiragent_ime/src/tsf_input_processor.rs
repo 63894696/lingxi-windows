@@ -1052,10 +1052,13 @@ impl ITfKeyEventSink_Impl for TsfInputProcessor_Impl {
         let punct_english = !mode;
 
         // ───── 2. 字母 a-z 处理 ─────
-        let ch_lower_opt: Option<char> = {
-            let n = (vk as u32) | 0x20;
-            char::from_u32(n).filter(|c| c.is_ascii_lowercase())
-        };
+        // 必须先限定 vk ∈ A-Z(0x41-0x5A)再 |0x20 转小写!
+        // 只靠 (vk|0x20).is_ascii_lowercase() 会把功能键误当字母:
+        //   VK_F8=0x77 → 'w'、VK_F7=0x76 → 'v'、F1-F11(0x70-0x7A) → p..z,
+        //   语音热键 F8 被吞进拼音候选栏(显示 w/wv、不上屏),就是这里漏了范围检查。
+        // 与 OnTestKeyDown 的 wants_key_state_full(0x41..=0x5A) 保持一致,
+        // 避免「OnTest 放行 + OnKeyDown 吞掉」的 TSF 矛盾丢键。
+        let ch_lower_opt = TsfInputProcessor::vk_to_letter(vk);
         if let Some(ch) = ch_lower_opt {
             #[cfg(feature = "dllentry_log")]
             crate::com_class_factory::log_dll_entry(&format!("OnKeyDown letter '{}' mode={} shift_held={} treat_en={}", ch, mode, shift_held, treat_letter_english));
@@ -1648,6 +1651,17 @@ impl TsfInputProcessor {
         }
     }
 
+    /// 仅 A-Z(0x41-0x5A)→ 小写字母;其余 vk(功能键/小键盘/标点)一律 None。
+    /// 2026-12-10:独立成纯函数以便单测 —— 历史上内联版只做 `(vk|0x20).is_ascii_lowercase()`,
+    /// 把 VK_F8(0x77) 吞成 'w'、VK_F7(0x76) 吞成 'v'(语音 F8 热键失效根因)。
+    pub fn vk_to_letter(vk: u16) -> Option<char> {
+        if (0x41..=0x5A).contains(&vk) {
+            char::from_u32((vk as u32) | 0x20).filter(|c| c.is_ascii_lowercase())
+        } else {
+            None
+        }
+    }
+
     /// 完整判定：`has_next/has_prev` 决定翻页键有没有目标页；
     /// `shift` 用于区分 0xBB/0xBD 的「翻页」与「标点上档」两种角色。
     /// 保持平铺 match 臂，不叠 guard + 宽 OR 臂（规避历史上的 rustc release 错编）。
@@ -2196,6 +2210,26 @@ mod punct_map_tests {
         // 其它键也不是。
         assert_eq!(T::paging_dir(0x22), None); // PgDn 走另一条路径
         assert_eq!(T::paging_dir(0x21), None); // PgUp
+    }
+
+    #[test]
+    fn vk_to_letter_rejects_function_keys() {
+        // 回归测试:2026-12-10 语音热键 F8 被吞进拼音候选栏(显示 w/wv)。
+        // VK_F1..F12 = 0x70..0x7B, |0x20 后正好落在 p..z 的 ASCII 上,
+        // 旧实现只查 is_ascii_lowercase() 会把它们全当字母。
+        assert_eq!(T::vk_to_letter(0x77), None, "VK_F8(0x77) 不能当字母 w");
+        assert_eq!(T::vk_to_letter(0x76), None, "VK_F7(0x76) 不能当字母 v");
+        for vk in 0x70u16..=0x7B {
+            assert_eq!(T::vk_to_letter(vk), None, "功能键 {vk:#04X} 不能当字母");
+        }
+        // 小键盘区同样不能撞字母(历史上 0x6A|0x20='j')
+        for vk in 0x60u16..=0x6F {
+            assert_eq!(T::vk_to_letter(vk), None, "小键盘 {vk:#04X} 不能当字母");
+        }
+        // 真正的 A-Z 必须正常转换(大小写都归到小写)
+        assert_eq!(T::vk_to_letter(0x41), Some('a'));
+        assert_eq!(T::vk_to_letter(0x5A), Some('z'));
+        assert_eq!(T::vk_to_letter(0x57), Some('w'), "真 W 键必须是 w");
     }
 
     #[test]
