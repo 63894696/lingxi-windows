@@ -26,12 +26,12 @@ pub const HELP_BODY: &str = "\
 
 /// 关于（对齐 Linux ABOUT_BODY；平台句改为 Windows / TSF；协议 AGPL-3.0）。
 pub const ABOUT_BODY: &str = "\
-灵犀拼音输入法（Windows / TSF）由 BabelSpan · Prisir（湃睿思）提供。\n\
+灵犀拼音输入法（Windows / TSF）v1.0.0 由 BabelSpan · Prisir（湃睿思）提供。\n\
 \n\
 产品定位：面向个人与专业场景的本地中文输入工具。核心能力包括拼音/混拼候选、整句解码、简繁输出、本地词库与用户词典管理。\n\
 \n\
-手写走系统 Ink（精度高于自研 ONNX/安卓同款方案）。\n\
-语音听写为可选组件（SenseVoice Small / onnxruntime），在本机完成识别。\n\
+手写输入：走 Windows 系统 Ink 识别（精度高于自研 ONNX 方案），本机完成、无需联网。\n\
+语音输入：内置离线语音听写（SenseVoice Small / onnxruntime），模型随安装包一并交付，装完即用、不上传音频。\n\
 不做 AI 助手菜单（属独立 PrisirAI 产品）。Windows 端不内置翻译面板。\n\
 \n\
 若需借助 AI Agent 定制输入法，请用菜单「开放 API」：默认关闭，仅 127.0.0.1。\n\
