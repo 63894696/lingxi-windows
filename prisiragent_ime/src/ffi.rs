@@ -272,7 +272,7 @@ fn locate_ime_dll_path() -> String {
 /// `prisir_ime_load(db_path=null)` 让引擎用默认路径,但引擎默认路径在 ctfmon/notepad
 /// 上下文里找不到词库 → load 返 null(实测 handle_null=true)→ 候选恒 0。
 /// 改为显式传绝对路径:先 PRISIR_CIKU_DB 环境变量,再几个部署常见位置,取第一个存在的。
-fn locate_ciku_db() -> Option<CString> {
+pub(crate) fn locate_ciku_db() -> Option<CString> {
     if let Ok(p) = std::env::var("PRISIR_CIKU_DB") {
         if !p.is_empty() && std::path::Path::new(&p).exists() {
             return CString::new(p).ok();

@@ -380,23 +380,27 @@ def _set_fg(hwnd):
 
 
 def type_text(text):
+    """剪贴板 + Ctrl+V 上屏。返回 True/False,并把每步写进 lingxi_debug.log。"""
     if not text:
-        return
+        _log("[WARN] type_text: 空文本,跳过")
+        return False
     try:
         import pyperclip
         pyperclip.copy(text)
-        print(f"[DEBUG] type_text: clipboard set")
+        _log(f"[DEBUG] type_text: clipboard set len={len(text)}")
     except Exception as e:
-        print(f"[WARN] type_text: clipboard failed: {e}")
-        return
+        _log(f"[WARN] type_text: clipboard failed: {e}")
+        return False
     try:
         import pyautogui
-        print(f"[DEBUG] type_text: sending ctrl+v")
+        _log("[DEBUG] type_text: sending ctrl+v")
         time.sleep(0.05)
         pyautogui.hotkey("ctrl", "v")
-        print(f"[DEBUG] type_text: ctrl+v sent")
+        _log("[DEBUG] type_text: ctrl+v sent")
+        return True
     except Exception as e:
-        print(f"[WARN] type_text: pyautogui failed: {e}")
+        _log(f"[WARN] type_text: pyautogui failed: {e}")
+        return False
 
 
 # ============================================================
@@ -893,26 +897,26 @@ class LingXiApp:
                 except Exception:
                     pass
             pcm = self.recorder.stop()
-            if len(pcm) < SAMPLE_RATE * 0.5:
-                if self._win:
-                    try:
-                        self._win.after(0, self._hide_float_ball)
-                    except Exception:
-                        pass
-                self.set_status("ready", "就绪(录音太短)")
-                return
-            # VAD 前奏检测: 检查是否有有效语音(能量阈值)
-            if not self._has_speech(pcm):
-                if self._win:
-                    try:
-                        self._win.after(0, self._hide_float_ball)
-                    except Exception:
-                        pass
-                self.set_status("ready", "就绪(未检测到语音)")
-                return
-            text = self.asr.transcribe(pcm)
-            if not text:
-                text = self._partial_text  # 定稿失败时回退流式结果
+            _log(
+                f"[DEBUG] _stop_transcribe: pcm={len(pcm)} samples "
+                f"({len(pcm) / SAMPLE_RATE:.2f}s), partial={self._partial_text!r}"
+            )
+            # 2026-12-11 修「流式预览有字、按热键却不上屏」:
+            # 旧逻辑在「录音太短 / 能量不足」时直接 return,把已经识别出的预览文本
+            # 丢掉(日志里也只有一行 stop,看不出原因)。现在这三种失败都回退到预览
+            # 文本上屏,并且每步都落日志,不再静默吞掉。
+            short = len(pcm) < SAMPLE_RATE * 0.5
+            no_speech = (not short) and (not self._has_speech(pcm))
+            if short:
+                _log("[WARN] _stop_transcribe: 录音过短/为空,回退流式预览文本")
+                text = self._partial_text
+            elif no_speech:
+                _log("[WARN] _stop_transcribe: 能量不足(未检测到语音),回退流式预览文本")
+                text = self._partial_text
+            else:
+                text = self.asr.transcribe(pcm)
+                if not text:
+                    text = self._partial_text  # 定稿失败时回退流式结果
             _log(f"[DEBUG] _stop_transcribe: raw text={text!r}")
             # 1) 字典纠偏:ASR 输出后术语替换
             text = self._apply_dict(text)
@@ -924,12 +928,11 @@ class LingXiApp:
             text = self._apply_style(text)
             _log(f"[DEBUG] _stop_transcribe: after style={text!r}")
             if text:
-                if self._target_hwnd:
-                    _set_fg(self._target_hwnd)
-                    time.sleep(0.1)
-                type_text(text)
-                self._add_history(text)
-                self.set_status("ready", f"✓ {text[:20]}")
+                self._commit_text(text)
+            elif short:
+                self.set_status("ready", "就绪(录音太短)")
+            elif no_speech:
+                self.set_status("ready", "就绪(未检测到语音)")
             else:
                 self.set_status("ready", "就绪(未识别到内容)")
             # 完成 → 隐藏悬浮球
@@ -938,7 +941,10 @@ class LingXiApp:
                     self._win.after(0, self._hide_float_ball)
                 except Exception:
                     pass
-        except Exception:
+        except Exception as e:
+            # 这里以前只把状态改回 ready,异常原因完全没落盘 → 用户只看到「没上屏」。
+            import traceback
+            _log(f"[ERROR] _stop_transcribe: {e}\n{traceback.format_exc()}")
             self._stop_partial_loop()
             if self._win:
                 try:
@@ -946,6 +952,30 @@ class LingXiApp:
                 except Exception:
                     pass
             self.set_status("ready", "就绪")
+
+    def _commit_text(self, text):
+        """切回目标窗口并把文本上屏(剪贴板 + Ctrl+V)。失败也落日志。"""
+        if not text:
+            return False
+        _log(
+            f"[DEBUG] _commit_text: target={self._target_hwnd} "
+            f"len={len(text)} text={text[:40]!r}"
+        )
+        if self._target_hwnd:
+            _set_fg(self._target_hwnd)
+            time.sleep(0.1)
+        try:
+            ok = type_text(text)
+        except Exception as e:
+            import traceback
+            _log(f"[ERROR] _commit_text: type_text raised: {e}\n{traceback.format_exc()}")
+            return False
+        if not ok:
+            _log("[ERROR] _commit_text: 上屏失败(看上面 type_text 日志)")
+            return False
+        self._add_history(text)
+        self.set_status("ready", f"✓ {text[:20]}")
+        return True
 
     def _has_speech(self, pcm, threshold=0.01):
         """VAD 前奏检测: 检查音频是否有有效语音(能量阈值)"""
@@ -1455,6 +1485,14 @@ class LingXiApp:
             self.set_status("ready", "就绪 — 按住右 Alt 说话")
             print(f"[OK] {APP_NAME} {msg}")
         _log(f"[BOOT] asr.load() ok={ok} msg={msg}")
+        try:
+            from lingxi_config import TRIGGER_KEY as _tk
+            _log(
+                f"[BOOT] frozen={_FROZEN} trigger={_tk:#x} "
+                f"log={_LOG_FILE} write_dir={_WRITE_DIR}"
+            )
+        except Exception as e:
+            _log(f"[WARN] BOOT 日志初始化出错: {e}")
 
         # 注册右 Alt 热键(已验证方案)
         self._start_hotkey()

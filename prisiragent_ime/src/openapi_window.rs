@@ -317,6 +317,7 @@ fn on_apply(hwnd: HWND) {
         port,
         bind: crate::open_api::DEFAULT_BIND.to_string(),
     };
+    crate::open_api::log_line(&format!("ui apply: enabled={enabled} port={port}"));
     set_status(hwnd, "正在应用…");
     match crate::open_api::apply_config(&cfg) {
         Ok(_) => {
@@ -330,7 +331,10 @@ fn on_apply(hwnd: HWND) {
                 set_status(hwnd, "已关闭");
             }
         }
-        Err(e) => set_status(hwnd, &format!("未能应用：{e}")),
+        Err(e) => {
+            crate::open_api::log_line(&format!("ui apply failed: {e}"));
+            set_status(hwnd, &format!("未能应用：{e}"))
+        }
     }
 }
 

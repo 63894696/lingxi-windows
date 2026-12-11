@@ -95,6 +95,30 @@ pub fn save_config(cfg: &OpenApiConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// 详细日志：写 `%LOCALAPPDATA%\Prisir\IME\open_api.log`（同时 stderr）。
+/// 这个 DLL 跑在 explorer / 各应用的进程里，没有控制台，
+/// 所以「应用失败 / 端口被别的宿主占用」只能靠文件留证据。
+pub fn log_line(msg: &str) {
+    eprintln!("[open_api] {msg}");
+    let path = config_path().with_file_name("open_api.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let _ = writeln!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [pid {}] {msg}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+            std::process::id()
+        );
+    }
+}
+
 pub fn is_listening() -> bool {
     LISTENING.load(Ordering::SeqCst)
 }
@@ -172,15 +196,33 @@ fn start_listener(bind: &str, port: u16) -> Result<bool, String> {
         );
         return Ok(true);
     }
+    // 每个 DLL 宿主进程(explorer / 记事本 / 浏览器 …)各有一份静态 LISTENING 状态,
+    // 本进程看不到别的进程已在监听。先探一次本机 /health,避免重复 bind 同一个端口
+    // 报 WSAEADDRINUSE("通常每个套接字地址只允许使用一次")。
+    if is_prisir_service_on(port) {
+        log_line(&format!(
+            "start_listener: port {port} already served by another Prisir host process; skip bind"
+        ));
+        return Ok(true);
+    }
     STOP.store(false, Ordering::SeqCst);
     let addr: SocketAddr = format!("{bind}:{port}")
         .parse()
         .map_err(|e| format!("bad addr {bind}:{port}: {e}"))?;
-    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    let listener = TcpListener::bind(addr).map_err(|e| {
+        let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!("端口 {port} 已被占用(不是灵犀进程),请换一个端口:{e}")
+        } else {
+            format!("bind {addr}: {e}")
+        };
+        log_line(&format!("start_listener: FAILED {msg}"));
+        msg
+    })?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking: {e}"))?;
     set_listening(true, Some(port));
+    log_line(&format!("start_listener: OK http://{bind}:{port}/"));
     println!("[open_api] listening on http://{bind}:{port}/");
     println!("[open_api] endpoints: GET /health  GET /status  POST /rpc");
 
@@ -204,6 +246,7 @@ fn start_listener(bind: &str, port: u16) -> Result<bool, String> {
             }
         }
         set_listening(false, None);
+        log_line("listener thread exit");
         println!("[open_api] listener thread exit");
     });
     Ok(true)
@@ -334,6 +377,7 @@ fn route(method: &str, path: &str, body: String) -> (u16, &'static str, String) 
             "application/json; charset=utf-8",
             json!({
                 "ok": true,
+                "service": "prisir-ime-open-api",
                 "listening": is_listening(),
                 "port": active_port(),
                 "pid": std::process::id(),
@@ -399,7 +443,8 @@ pub fn rpc_get() -> serde_json::Value {
         "enabled": cfg.enabled,
         "port": cfg.port,
         "bind": cfg.bind,
-        "listening": is_listening(),
+        // 本进程没在监听,但另一个 DLL 宿主进程在监听也算服务可用
+        "listening": is_listening() || (cfg.enabled && is_prisir_service_on(cfg.port)),
         "active_port": active_port(),
         "config_path": config_path().display().to_string(),
     })
@@ -430,6 +475,13 @@ pub fn apply_config(cfg: &OpenApiConfig) -> Result<String, String> {
     let mut cfg = cfg.clone();
     cfg.bind = DEFAULT_BIND.to_string();
     save_config(&cfg)?;
+    log_line(&format!(
+        "apply_config: enabled={} port={} local_listening={} local_port={:?}",
+        cfg.enabled,
+        cfg.port,
+        is_listening(),
+        active_port()
+    ));
 
     let need_restart = is_listening()
         && (active_port() != Some(cfg.port) || !cfg.enabled);
@@ -446,6 +498,7 @@ pub fn apply_config(cfg: &OpenApiConfig) -> Result<String, String> {
 
     if cfg.enabled {
         if is_listening() && active_port() == Some(cfg.port) {
+            log_line("apply_config: already listening on requested port");
             return Ok(format!("已开启 · 监听 127.0.0.1:{}", cfg.port));
         }
         start_listener(&cfg.bind, cfg.port)?;
@@ -453,11 +506,50 @@ pub fn apply_config(cfg: &OpenApiConfig) -> Result<String, String> {
         thread::sleep(Duration::from_millis(80));
         if is_listening() {
             Ok(format!("已开启 · 监听 127.0.0.1:{}", cfg.port))
+        } else if is_prisir_service_on(cfg.port) {
+            log_line("apply_config: served by another host process");
+            Ok(format!(
+                "已开启 · 监听 127.0.0.1:{}（由另一个灵犀进程托管）",
+                cfg.port
+            ))
         } else {
+            log_line("apply_config: NOT listening after start");
             Err("已写入配置，但监听未起来".into())
         }
+    } else if is_prisir_service_on(cfg.port) {
+        // 关闭只作用于本进程；别的宿主进程还在监听时要说清楚，否则用户以为没关掉。
+        log_line("apply_config: disabled locally, still served by another host");
+        Ok(format!(
+            "已关闭本进程；{} 仍由另一个灵犀进程监听（重启该程序后停止）",
+            cfg.port
+        ))
     } else {
+        log_line("apply_config: disabled");
         Ok("已关闭开放 API".into())
+    }
+}
+
+/// 端口是否已由**灵犀**的开放 API 服务(任意进程)在监听。
+/// 只看本进程的静态状态会把「别的宿主进程已在监听」当成「还没起」,重复 bind 报 10048。
+pub fn is_prisir_service_on(port: u16) -> bool {
+    use std::net::TcpStream;
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(400),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).contains("prisir-ime-open-api"),
+        _ => false,
     }
 }
 
@@ -498,6 +590,16 @@ mod tests {
         assert!(!c.enabled);
         assert_eq!(c.port, DEFAULT_PORT);
         assert_eq!(c.bind, "127.0.0.1");
+    }
+
+    #[test]
+    fn health_identifies_service() {
+        let (status, _, body) = route("GET", "/health", String::new());
+        assert_eq!(status, 200);
+        assert!(
+            body.contains("prisir-ime-open-api"),
+            "health must identify the service so a second host can detect it: {body}"
+        );
     }
 
     #[test]

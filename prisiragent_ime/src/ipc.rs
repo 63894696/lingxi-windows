@@ -158,13 +158,13 @@ pub fn handle_request(line: &str) -> String {
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .unwrap_or_else(|| {
-                    std::env::var("PRISIR_CIKU_DB").unwrap_or_else(|_| {
-                        std::env::var("LOCALAPPDATA")
-                            .map(|d| format!("{}\\Prisir\\Browser\\models\\ciku.db", d))
-                            .unwrap_or_else(|_| {
-                                "voice_input\\lingxi_ime\\backend\\ciku.db".to_string()
-                            })
-                    })
+                    // 与 DLL 内部同一个探测器：PRISIR_CIKU_DB → C:\PrisirIME\models\ciku.db
+                    // → C:\Program Files\PrisirIME\models\ciku.db。
+                    // 旧的 %LOCALAPPDATA%\Prisir\Browser\models\ciku.db 早已不存在，
+                    // 写死它会让 query 一律 load engine failed。
+                    crate::ffi::locate_ciku_db()
+                        .map(|c| c.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "voice_input\\lingxi_ime\\backend\\ciku.db".to_string())
                 });
             let db_c = match std::ffi::CString::new(db_path.clone()) {
                 Ok(c) => c,
