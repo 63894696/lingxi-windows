@@ -1,0 +1,33 @@
+# Codemagic CI — macOS 输入法迁移可行性验证 + 构建
+# 个人免费方案: 每月 500 分钟 Mac mini M2,单次构建上限 120 分钟
+# 触发方式: API POST /builds (appId, workflowId, branch)
+
+workflows:
+  # 最小验证:确认账号能驱动 macOS + Xcode 工具链(零成本 PoC)
+  macos-toolchain-check:
+    name: macOS toolchain check
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      vars:
+        WORKFLOW_MARKER: "lingxi-macos-toolchain-check"
+    scripts:
+      - name: 验证 macOS + Xcode 工具链
+        script: |
+          set -e
+          echo "=== OS ==="
+          sw_vers
+          echo "=== Xcode ==="
+          xcodebuild -version
+          echo "=== clang ==="
+          clang --version | head -2
+          echo "=== Rust (若预装) ==="
+          rustc --version 2>/dev/null || echo "rustc not preinstalled"
+          echo "=== TOOLCHAIN_OK ==="
+
+  # iOS 键盘/ macOS IMK 应用构建(后续填入实际步骤)
+  # macos-imk-build:
+  #   name: macOS IMK input method
+  #   instance_type: mac_mini_m2
+  #   max_build_duration: 60
+  #   scripts: ...
