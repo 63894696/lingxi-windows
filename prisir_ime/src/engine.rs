@@ -1815,7 +1815,15 @@ impl ImeEngine {
         if input.is_empty() || selected.is_empty() {
             return;
         }
-        let _ = self.db.add_user_word(input, selected, 1);
+        // 手工造词(2026-12-16 修「造好的符号词越用越靠后直到消失」):
+        // 手工词的固定位置由 pos 表达、约定 seq=0;而 add_user_word 的
+        // `ON CONFLICT(key,value) DO UPDATE SET seq=excluded.seq` 会把 seq 改成正数,
+        // 把手工词「转性」成自动学成词 → manual_words_for(只认 seq=0 AND pos>0)
+        // 再也查不到它,位置交给词频规则 → 实测 #1→#3→消失。
+        // 手工词跳过自动学成写入(位置本来就锁定了,不需要再学),但照常记词频/bigram。
+        if !self.db.is_manual_word(selected) {
+            let _ = self.db.add_user_word(input, selected, 1);
+        }
 
         // 个人词频闭环:按「词本身」累加选择次数(跨全拼/简拼/混拼形态)。
         // 与上面的 add_user_word 语义互补:user_word 管「置顶+位置锁定」,
@@ -2671,6 +2679,37 @@ mod user_freq_tests {
 
         // 频次不涨时位置必须稳定(不能自己往回掉)
         assert_eq!(rank(&e), 1, "重复查询结果稳定");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-16 回归:手工造词被上屏「转性」成自动学成词 → 位置递减直到消失。
+    /// 特殊符号(𝕏=xxx 这类无拼音对齐的词)走手工造词,反复上屏必须稳定锁在 pos=1。
+    #[test]
+    fn manual_word_not_converted_by_learning() {
+        let (e, dir) = temp_engine();
+        drop(e);
+        {
+            let c = rusqlite::Connection::open(dir.join("ciku.db")).unwrap();
+            c.execute_batch(
+                "INSERT INTO phrase(jp,key,value,weight) VALUES
+                 ('xxx','xxx','xxxx',100),
+                 ('xxx','xxx','xxx',50);",
+            ).unwrap();
+        }
+        let e = ImeEngine::new(dir.join("ciku.db").to_str().unwrap()).unwrap();
+        e.db.add_manual_word("xxx", "𝕏", 1).unwrap();
+        let rank = |e: &ImeEngine| -> usize {
+            e.query("xxx").iter().position(|c| c.0 == "𝕏").map(|i| i + 1).unwrap_or(0)
+        };
+        assert_eq!(rank(&e), 1, "刚造好:手工词锁在第 1 位");
+        for round in 1..=4 {
+            e.learn("xxx", "𝕏");
+            assert_eq!(rank(&e), 1, "第 {round} 次上屏后手工词仍须锁在第 1 位(不得转性为学成词)");
+            let seq: i64 = rusqlite::Connection::open(dir.join("ciku.user.db")).unwrap()
+                .query_row("SELECT seq FROM user_word WHERE key='xxx' AND value='𝕏'", [], |r| r.get(0))
+                .unwrap_or(-1);
+            assert_eq!(seq, 0, "手工词 seq 必须保持 0(被转性就会 >0)");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

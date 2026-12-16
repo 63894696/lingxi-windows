@@ -886,6 +886,25 @@ impl CikuDb {
         rows.filter_map(|x| x.ok()).collect()
     }
 
+    /// 选中的词是否为**手工造词**(seq=0 且 pos>0)。
+    /// 2026-12-16:上屏学习 learn() 用 add_user_word 无条件把选中的词写成自动学成词,
+    /// 其 `ON CONFLICT(key,value) DO UPDATE SET seq=excluded.seq` 会把手工词的 seq
+    /// 从 0 改成正数 → 手工插位路径(manual_words_for 只认 seq=0 AND pos>0)再也查不到
+    /// → 表现为「造好的符号词第一次直出、越用越靠后、最后消失」。
+    /// 按 value 查全部手工行(不按 key):手工词有全拼主行+简拼别名行,用户用哪种编码
+    /// 命中都算同一个手工词,都不能被转性。
+    pub fn is_manual_word(&self, word: &str) -> bool {
+        let Some(uc) = &self.user_conn else {
+            return false;
+        };
+        uc.query_row(
+            "SELECT 1 FROM user_word WHERE value=?1 AND seq=0 AND pos>0 LIMIT 1",
+            rusqlite::params![word],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    }
+
     /// 手工造词的**主行**(全拼 key,alias=0)→ [(拼音, 词, pos)]。
     /// 混拼扫描用:别名行不参与,否则同一个词会被算两次。
     /// LIMIT 201:超过 200 条就放弃混拼(见 `manual_words_mixed`),这里顺手把扫描截断。
