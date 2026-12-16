@@ -25,6 +25,36 @@ workflows:
           rustc --version 2>/dev/null || echo "rustc not preinstalled"
           echo "=== TOOLCHAIN_OK ==="
 
+  # 引擎 macOS 编译验证:Rust cdylib 能否在 arm64 macOS 编出(迁移地基)
+  macos-engine-build:
+    name: macOS engine build check
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      vars:
+        CARGO_TERM_COLOR: always
+    scripts:
+      - name: 安装 Rust 工具链(Mac mini 未预装)
+        script: |
+          set -e
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          source "$HOME/.cargo/env"
+          rustc --version
+          cargo --version
+      - name: 编译引擎 cdylib (macOS arm64)
+        script: |
+          set -e
+          source "$HOME/.cargo/env"
+          cd prisir_ime
+          cargo build --release --lib
+          echo "=== 产物 ==="
+          ls -la target/release/*.dylib target/release/*.so 2>/dev/null || true
+          echo "=== ENGINE_BUILD_OK ==="
+    artifacts:
+      - prisir_ime/target/release/*dylib
+
   # iOS 键盘/ macOS IMK 应用构建(后续填入实际步骤)
   # macos-imk-build:
   #   name: macOS IMK input method
