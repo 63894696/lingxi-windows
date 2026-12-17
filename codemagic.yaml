@@ -55,9 +55,27 @@ workflows:
     artifacts:
       - prisir_ime/target/release/*dylib
 
-  # iOS 键盘/ macOS IMK 应用构建(后续填入实际步骤)
-  # macos-imk-build:
-  #   name: macOS IMK input method
-  #   instance_type: mac_mini_m2
-  #   max_build_duration: 60
-  #   scripts: ...
+  # macOS IMK 输入法 bundle 编译(引擎 + 宿主 + 资源打包)
+  macos-imk-build:
+    name: macOS IMK input method
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      vars:
+        CARGO_TERM_COLOR: always
+    scripts:
+      - name: 安装 Rust 工具链(Mac mini 未预装)
+        script: |
+          set -e
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          source "$HOME/.cargo/env"
+          rustc --version
+      - name: 编译 IMK bundle
+        script: |
+          set -e
+          chmod +x macos/build_imk.sh
+          bash macos/build_imk.sh
+    artifacts:
+      - macos/dist/PrisirIME.bundle/**/*

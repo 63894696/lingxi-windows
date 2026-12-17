@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- ============ 基础包信息 ============ -->
+    <key>CFBundleName</key>
+    <string>Prisir IME</string>
+    <key>CFBundleDisplayName</key>
+    <string>灵犀拼音</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.prisir.inputmethod.lingxi</string>
+    <key>CFBundleVersion</key>
+    <string>1.0.2</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.2</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleExecutable</key>
+    <string>LingxiIME</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+
+    <!-- ============ IMK 核心字段 ============ -->
+    <!-- 注意: 必须含 .inputmethod. 否则 TIS 第一步 filter 直接 skip -->
+    <key>InputMethodConnectionName</key>
+    <string>com.prisir.inputmethod.lingxi_Connection</string>
+
+    <key>TISInputSourceID</key>
+    <string>com.prisir.inputmethod.lingxi</string>
+    <key>TISIntendedLanguage</key>
+    <string>zh-Hans</string>
+    <key>TISBundleIconName</key>
+    <string>AppIcon</string>
+
+    <!-- ============ 输入模式定义 ============ -->
+    <key>ComponentInputModeDict</key>
+    <dict>
+        <key>tsInputModeListKey</key>
+        <dict>
+            <!-- 中文拼音模式(默认) -->
+            <key>com.prisir.inputmethod.lingxi.Hans</key>
+            <dict>
+                <key>TISInputSourceID</key>
+                <string>com.prisir.inputmethod.lingxi.Hans</string>
+                <key>TISIntendedLanguage</key>
+                <string>zh-Hans</string>
+                <key>tsInputModeScriptKey</key>
+                <string>smHan</string>
+                <key>tsInputModePrimaryInScriptKey</key>
+                <true/>
+                <key>tsInputModeMenuIconFileKey</key>
+                <string>AppIcon</string>
+                <key>tsInputModeAlternateMenuIconFileKey</key>
+                <string>AppIcon</string>
+                <key>tsInputModeSelectedStateKey</key>
+                <string>menuselected</string>
+                <key>tsInputModeDeselectedStateKey</key>
+                <string>menunselected</string>
+                <key>CFBundleName</key>
+                <string>灵犀拼音</string>
+            </dict>
+            <!-- 英文/原样模式 -->
+            <key>com.prisir.inputmethod.lingxi.Roman</key>
+            <dict>
+                <key>TISInputSourceID</key>
+                <string>com.prisir.inputmethod.lingxi.Roman</string>
+                <key>TISIntendedLanguage</key>
+                <string>en</string>
+                <key>tsInputModeScriptKey</key>
+                <string>smRoman</string>
+                <key>tsInputModeMenuIconFileKey</key>
+                <string>AppIcon</string>
+                <key>tsInputModeAlternateMenuIconFileKey</key>
+                <string>AppIcon</string>
+                <key>CFBundleName</key>
+                <string>灵犀拼音-英文</string>
+            </dict>
+        </dict>
+        <key>tsVisibleInputModeOrderedArrayKey</key>
+        <array>
+            <string>com.prisir.inputmethod.lingxi.Hans</string>
+            <string>com.prisir.inputmethod.lingxi.Roman</string>
+        </array>
+        <key>tsInputModeDefaultKey</key>
+        <string>com.prisir.inputmethod.lingxi.Hans</string>
+    </dict>
+</dict>
+</plist>
