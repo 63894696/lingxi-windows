@@ -41,7 +41,14 @@ test -x "$MACOS_DIR/LingxiIME" || { echo "bundle executable missing"; exit 1; }
 echo "=== [5/5] 拷贝资源 (dylib + 词库 + plist) ==="
 cp "$ENGINE_DYLIB" "$FRAM/libprisir_ime.dylib"
 mkdir -p "$RES/models"
-cp "$ROOT/installer/stage/models/ciku.db" "$RES/models/ciku.db"
+# ciku.db 被 .gitignore 排除，CI clone 后不存在；
+# 编译验证阶段允许缺失（引擎运行时从用户 Application Support 找）。
+if [ -f "$ROOT/installer/stage/models/ciku.db" ]; then
+    cp "$ROOT/installer/stage/models/ciku.db" "$RES/models/ciku.db"
+    echo "词库已打包: $(du -h "$RES/models/ciku.db" | cut -f1)"
+else
+    echo "WARN: ciku.db 不在仓库中，跳过（发布版需另行注入词库）"
+fi
 cp "$IME/Info.plist" "$CONTENTS/Info.plist"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 
