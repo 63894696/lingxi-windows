@@ -57,8 +57,9 @@
     _selectedIndex = 0;
 
     if ([_words count] > 0) {
-        [_candidatesWindow setCandidates:_words];
-        [_candidatesWindow setSelectedCandidateIndex:0];
+        // IMKCandidates 正确 API: setCandidateData: / selectCandidate: / show
+        [_candidatesWindow setCandidateData:_words];
+        [_candidatesWindow selectCandidate:0];
         [_candidatesWindow performSelector:@selector(show) withObject:nil afterDelay:0];
         // marked text 显示拼音（属性随 attributed string 传递）
         NSAttributedString *marked = [[NSAttributedString alloc]
