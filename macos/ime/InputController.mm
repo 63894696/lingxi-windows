@@ -8,11 +8,15 @@
     self = [super initWithServer:server delegate:delegate client:inputClient];
     if (self) {
         _buffer = [NSMutableString string];
-        _candidates = [NSMutableArray array];
+        _words = [NSMutableArray array];
         _bridge = [[LingxiEngineBridge alloc] init];
         [_bridge loadFromBundle];
         _chineseMode = YES;
         _selectedIndex = 0;
+        // IMKCandidates 必须由输入法自己创建并持有（IMKInputController 无 -candidates getter）
+        _candidatesWindow = [[IMKCandidates alloc]
+                             initWithServer:server
+                                  panelType:kIMKSingleColumnScrollingCandidatePanel];
     }
     return self;
 }
@@ -35,65 +39,69 @@
     return out;
 }
 
-/// 用当前缓冲刷新候选窗
-- (void)refreshCandidates:(id)sender {
-    [_candidates removeAllObjects];
-    if ([_buffer length] > 0 && _chineseMode) {
-        std::string json = [_bridge query:[_buffer UTF8String]];
-        [_candidates addObjectsFromArray:[self parseCandidates:json]];
-    }
-    _selectedIndex = 0;
-
-    if ([_candidates count] > 0) {
-        [[self candidates] setCandidates:_candidates];
-        [[self candidates] setSelectedCandidateIndex:0];
-        [[self candidates] performSelector:@selector(show) withObject:nil afterDelay:0];
-        // 把拼音缓冲作为 visible composition 显示在光标处
-        NSDictionary *attrs = [self compositionAttributes];
-        [sender setMarkedText:_buffer
-               selectionRange:NSMakeRange([_buffer length], 0)
-             replacementRange:NSMakeRange(NSNotFound, NSNullLocation)
-                   attributes:attrs];
-    } else {
-        [[self candidates] hide];
-        [sender setMarkedText:@"" selectionRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, NSNullLocation)];
-    }
-}
+/// replacementRange 用"未指定"表示在当前光标处操作
+- (NSRange)unspecifiedRange { return NSMakeRange(NSNotFound, 0); }
 
 - (NSDictionary *)compositionAttributes {
     return @{ NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
               NSForegroundColorAttributeName: [NSColor labelColor] };
 }
 
+/// 用当前缓冲刷新候选窗
+- (void)refreshCandidates:(id)sender {
+    [_words removeAllObjects];
+    if ([_buffer length] > 0 && _chineseMode) {
+        std::string json = [_bridge query:[_buffer UTF8String]];
+        [_words addObjectsFromArray:[self parseCandidates:json]];
+    }
+    _selectedIndex = 0;
+
+    if ([_words count] > 0) {
+        [_candidatesWindow setCandidates:_words];
+        [_candidatesWindow setSelectedCandidateIndex:0];
+        [_candidatesWindow performSelector:@selector(show) withObject:nil afterDelay:0];
+        // marked text 显示拼音（属性随 attributed string 传递）
+        NSAttributedString *marked = [[NSAttributedString alloc]
+                                      initWithString:_buffer
+                                          attributes:[self compositionAttributes]];
+        [sender setMarkedText:marked
+               selectionRange:NSMakeRange([_buffer length], 0)
+             replacementRange:[self unspecifiedRange]];
+    } else {
+        [_candidatesWindow hide];
+        [sender setMarkedText:@""
+               selectionRange:NSMakeRange(0, 0)
+             replacementRange:[self unspecifiedRange]];
+    }
+}
+
 #pragma mark - 上屏 / 清空
 
 - (void)clearBuffer {
     [_buffer setString:@""];
-    [_candidates removeAllObjects];
-    [[self candidates] hide];
+    [_words removeAllObjects];
+    [_candidatesWindow hide];
 }
 
 - (void)selectCandidate:(NSInteger)index client:(id)sender {
-    if (index < 0 || index >= (NSInteger)[_candidates count]) return;
-    NSString *word = _candidates[(NSUInteger)index];
-    // 简繁转换（如启用）
-    // 上屏并清除 marker
-    [sender insertText:word replacementRange:NSMakeRange(NSNotFound, NSNullLocation)];
+    if (index < 0 || index >= (NSInteger)[_words count]) return;
+    NSString *word = _words[(NSUInteger)index];
+    [sender insertText:word replacementRange:[self unspecifiedRange]];
     if ([_buffer length] > 0) {
         [_bridge learn:[_buffer UTF8String] selected:[word UTF8String]];
     }
     [self clearBuffer];
-    [sender setMarkedText:@"" selectionRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, NSNullLocation)];
+    [sender setMarkedText:@"" selectionRange:NSMakeRange(0, 0) replacementRange:[self unspecifiedRange]];
 }
 
 #pragma mark - 事件处理（IMKServerInput 协议）
 
 - (BOOL)handleEvent:(NSEvent *)event client:(id)sender {
-    // 非中文模式：原样透传
+    // 非中文模式：原样透传，空格切回中文
     if (!_chineseMode) {
-        if ([event keyCode] == 49) { // Space: 切回中文
+        if ([event keyCode] == 49) { // Space
             _chineseMode = YES;
-            [self updateModeMenu];
+            NSLog(@"[LingxiIME] mode -> Chinese");
             return YES;
         }
         return NO;
@@ -103,7 +111,7 @@
     if (!chars || [chars length] == 0) return NO;
     unichar ch = [chars characterAtIndex:0];
 
-    // Esc (0x1B): 清空缓冲
+    // Esc: 清空缓冲
     if (ch == 0x1B) {
         if ([_buffer length] > 0) { [self clearBuffer]; return YES; }
         return NO;
@@ -122,7 +130,7 @@
     // 数字选字 1-9
     if (ch >= '1' && ch <= '9') {
         NSInteger idx = ch - '1';
-        if (idx < (NSInteger)[_candidates count]) {
+        if (idx < (NSInteger)[_words count]) {
             [self selectCandidate:idx client:sender];
             return YES;
         }
@@ -131,20 +139,19 @@
 
     // 空格：上屏首选
     if (ch == ' ') {
-        if ([_candidates count] > 0) {
+        if ([_words count] > 0) {
             [self selectCandidate:_selectedIndex client:sender];
             return YES;
         }
-        // 无候选：空格原样上屏（英文模式行为）
         return NO;
     }
 
     // 回车：上屏原始拼音（保留英文输入能力）
     if (ch == 0x0D || ch == 0x03) {
         if ([_buffer length] > 0) {
-            [sender insertText:_buffer replacementRange:NSMakeRange(NSNotFound, NSNullLocation)];
+            [sender insertText:_buffer replacementRange:[self unspecifiedRange]];
             [self clearBuffer];
-            [sender setMarkedText:@"" selectionRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, NSNullLocation)];
+            [sender setMarkedText:@"" selectionRange:NSMakeRange(0, 0) replacementRange:[self unspecifiedRange]];
             return YES;
         }
         return NO;
@@ -157,23 +164,16 @@
         return YES;
     }
 
-    // 中英文切换：Shift (方向键码 56/60)
+    // 中英文切换：Shift (keyCode 56/60)
     if ([event keyCode] == 56 || [event keyCode] == 60) {
         if ([_buffer length] == 0) {
             _chineseMode = !_chineseMode;
-            [self updateModeMenu];
+            NSLog(@"[LingxiIME] mode -> %@", _chineseMode ? @"Chinese" : @"English");
             return YES;
         }
     }
 
     return NO;
-}
-
-- (void)updateModeMenu {
-    // 更新输入源菜单显示（中/英）——后续接状态栏菜单时实现
-    NSString *title = _chineseMode ? @"中" : @"英";
-    [self setMenu:[self menu]];  // 占位：保持菜单有效
-    NSLog(@"[LingxiIME] mode -> %@", title);
 }
 
 #pragma mark - 会话生命周期
@@ -184,7 +184,7 @@
 
 - (void)deactivateServer:(id)sender {
     [self clearBuffer];
-    [sender setMarkedText:@"" selectionRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, NSNullLocation)];
+    [sender setMarkedText:@"" selectionRange:NSMakeRange(0, 0) replacementRange:[self unspecifiedRange]];
 }
 
 @end
